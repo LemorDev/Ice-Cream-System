@@ -45,7 +45,7 @@ function newestFirst<T extends { id: string }>(rows: T[], field: keyof T): T[] {
 
 export function getOverheadForStall(stall: Stall | null): OverheadItem[] {
   if (!stall) return DEFAULT_OVERHEAD_ITEMS
-  if (Array.isArray(stall.overhead_config) && stall.overhead_config.length > 0) {
+  if (Array.isArray(stall.overhead_config)) {
     return stall.overhead_config
   }
   return DEFAULT_OVERHEAD_ITEMS
@@ -154,7 +154,7 @@ export async function loadWorkspace(client: DbClient, stallId: string): Promise<
       closing_cash_total: day.closing_cash_total === null ? null : Number(day.closing_cash_total),
     })) as BusinessDay[], 'opened_at'),
     revenueDeductions: newestFirst((deductionsUnavailable ? [] : throwIfError(deductionResult)).map((deduction) => ({
-      ...deduction, amount: Number(deduction.amount), business_date: businessDateById.get(deduction.business_day_id) ?? getBusinessDateKey(deduction.occurred_at),
+      ...deduction, amount: Number(deduction.amount), business_date: businessDateFor(deduction.business_day_id, deduction.occurred_at),
     })) as RevenueDeduction[], 'occurred_at'),
     saleReversals: newestFirst(throwIfError(reversalResult).map((reversal) => ({
       ...reversal,

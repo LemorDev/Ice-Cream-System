@@ -26,7 +26,8 @@ class PosCredentialVault @Inject constructor(@ApplicationContext context: Contex
     private val active = AtomicFile(File(context.noBackupFilesDir, "pos-session.enc"))
     private val revocations = AtomicFile(File(context.noBackupFilesDir, "pos-revocations.enc"))
     private val offlineCashier = AtomicFile(File(context.noBackupFilesDir, "pos-offline-cashier.enc"))
-    private val offlineAttempts = AtomicFile(File(context.noBackupFilesDir, "pos-offline-attempts.enc"))
+    // Keep the existing file and encryption context so pending cooldowns survive updates.
+    private val passwordAttempts = AtomicFile(File(context.noBackupFilesDir, "pos-offline-attempts.enc"))
     private val lockMarker = File(context.noBackupFilesDir, "pos-locked")
     private val activationPassword = AtomicFile(File(context.noBackupFilesDir, "pos-activation-password.enc"))
     private val keyAlias = "coolerz-pos-session-v1"
@@ -75,28 +76,25 @@ class PosCredentialVault @Inject constructor(@ApplicationContext context: Contex
     @Synchronized
     internal fun clearOfflineCashier() {
         offlineCashier.delete()
-        offlineAttempts.delete()
     }
 
     @Synchronized
-    internal fun checkOfflinePasswordAttempts(now: Instant = Instant.now()) {
-        val attempts = read(offlineAttempts, "offline-attempts")?.let(::JSONObject) ?: return
-        check(attempts.getInt("count") < 5 || now.epochSecond >= attempts.getLong("until")) {
-            "Too many offline sign-in attempts. Try again in 15 minutes."
-        }
+    internal fun checkPasswordAttempts(now: Instant = Instant.now()) {
+        readPasswordAttempts().cooldownMessage(now.epochSecond)?.let { throw IllegalArgumentException(it) }
     }
 
     @Synchronized
-    internal fun recordOfflinePasswordFailure(now: Instant = Instant.now()) {
-        val attempts = read(offlineAttempts, "offline-attempts")?.let(::JSONObject)
-        val until = attempts?.getLong("until")?.takeIf { it > now.epochSecond }
-        val count = if (until == null) 1 else requireNotNull(attempts).getInt("count") + 1
-        write(offlineAttempts, "offline-attempts",
-            JSONObject().put("count", count).put("until", until ?: now.plusSeconds(900).epochSecond).toString())
+    internal fun recordPasswordFailure(now: Instant = Instant.now()): String {
+        val attempts = readPasswordAttempts().afterRejection(now.epochSecond)
+        write(passwordAttempts, "offline-attempts", Json.encodeToString(PasswordAttempts.serializer(), attempts))
+        return attempts.rejectionMessage(now.epochSecond)
     }
 
+    private fun readPasswordAttempts(): PasswordAttempts =
+        read(passwordAttempts, "offline-attempts")?.let { Json.decodeFromString<PasswordAttempts>(it) } ?: PasswordAttempts()
+
     @Synchronized
-    internal fun clearOfflinePasswordAttempts() = offlineAttempts.delete()
+    internal fun clearPasswordAttempts() = passwordAttempts.delete()
 
     @Synchronized
     fun queueRevocation(token: String, expiresAt: String) {

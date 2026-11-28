@@ -8,6 +8,7 @@ import com.icecreampost.pos.data.remote.interceptor.DeviceIdentity
 import com.icecreampost.pos.data.remote.interceptor.SessionTokenStore
 import com.icecreampost.pos.data.repository.SessionRepository
 import com.icecreampost.pos.di.NetworkModule
+import com.icecreampost.pos.security.PosCredentialVault
 import io.mockk.*
 import kotlinx.coroutines.test.runTest
 import okhttp3.MediaType.Companion.toMediaType
@@ -24,7 +25,12 @@ import retrofit2.converter.kotlinx.serialization.asConverterFactory
 /** Uses the production Retrofit converter, without contacting a live backend. */
 class SessionHttpContractTest {
     private val requests = mutableListOf<String>()
-    private fun api(recoveryBody: String = "null", loginStatus: Int = 200, activated: Boolean = true): SupabaseApi {
+    private fun api(
+        recoveryBody: String = "null",
+        loginStatus: Int = 200,
+        activated: Boolean = true,
+        loginError: String = """{"code":"28000","message":"INVALID_CREDENTIALS"}""",
+    ): SupabaseApi {
         val client = OkHttpClient.Builder().addInterceptor { chain ->
             val request = chain.request()
             val endpoint = request.url.pathSegments.last()
@@ -34,7 +40,7 @@ class SessionHttpContractTest {
                     "session_token":"test-token","user_id":"cashier","stall_id":"stall",
                     "display_name":"Test Cashier","role":"cashier","expires_at":"2099-01-01T00:00:00Z",
                     "device_id":${if (activated) "\"device\"" else "null"},"is_activated":$activated
-                }]""" else """{"code":"28000","message":"INVALID_CREDENTIALS"}"""
+                }]""" else loginError
                 "get_resumable_pos_day" -> recoveryBody
                 "renew_pos_session" -> {
                     assertEquals("test-token", request.header("X-Session-Token"))
@@ -57,14 +63,17 @@ class SessionHttpContractTest {
     private val days = mockk<BusinessDayDao>(relaxed = true)
     private val states = mockk<SyncStateDao>(relaxed = true)
     private val tokens = SessionTokenStore()
+    private val credentials = mockk<PosCredentialVault>(relaxed = true) {
+        every { readOfflineCashier() } returns null
+        every { recordPasswordFailure(any()) } returns
+            "Check the stall code, employee ID, and password. 4 attempts left on this POS."
+    }
+
     private fun repository(api: SupabaseApi): SessionRepository {
         coEvery { sessions.getCurrent() } returns null
         coEvery { states.find("device-stall") } returns null
         coEvery { states.findPersistedStallIds() } returns emptyList()
         val identity = mockk<DeviceIdentity> { every { id } returns "test-hardware" }
-        val credentials = mockk<com.icecreampost.pos.security.PosCredentialVault>(relaxed = true) {
-            every { readOfflineCashier() } returns null
-        }
         return SessionRepository(sessions, api, tokens, identity, days, states, credentials)
     }
 
@@ -103,6 +112,8 @@ class SessionHttpContractTest {
         val failure = runCatching { repository(api(loginStatus = 401)).signIn("MAIN-001", "RBB567", "wrong") }.exceptionOrNull()
         assertTrue(failure is IllegalArgumentException)
         assertTrue(failure?.message.orEmpty().contains("employee ID"))
+        assertTrue(failure?.message.orEmpty().contains("4 attempts left"))
+        verify(exactly = 1) { credentials.recordPasswordFailure(any()) }
         coVerify(exactly = 0) { sessions.save(any()) }
         assertNull(tokens.token)
     }
@@ -111,8 +122,18 @@ class SessionHttpContractTest {
         val failure = runCatching { repository(api(loginStatus = 429)).signIn("MAIN-001", "RBB567", "test-password") }.exceptionOrNull()
         assertTrue(failure?.message.orEmpty().contains("Wait a minute"))
         assertEquals(listOf("login_pos_with_password"), requests)
+        verify(exactly = 0) { credentials.recordPasswordFailure(any()) }
         coVerify(exactly = 0) { sessions.save(any()) }
         assertNull(tokens.token)
+    }
+
+    @Test fun `device proof rejection does not count as an incorrect password`() = runTest {
+        val rejected = api(loginStatus = 403, loginError = """{"message":"POS_DEVICE_PROOF_DENIED"}""")
+        val failure = runCatching { repository(rejected).signIn("MAIN-001", "RBB567", "test-password") }.exceptionOrNull()
+
+        assertEquals("Unable to verify sign-in on this POS. Check the connection and device setup.", failure?.message)
+        verify(exactly = 0) { credentials.recordPasswordFailure(any()) }
+        coVerify(exactly = 0) { sessions.save(any()) }
     }
 
     @Test fun `invalid recovery JSON fails without saving a session or retaining the new token`() = runTest {

@@ -111,6 +111,7 @@ export type TransactionItem = {
   transaction_id: string
   product_id: string | null
   product_name: string
+  catalog_product_name?: string | null
   quantity: number
   unit_price: number
   line_total: number
@@ -196,8 +197,11 @@ export type DailyProfitReport = {
   cogs: number
   wasteCost: number
   fixedOverhead: number
+  overheadRecorded: boolean
+  overheadConfigured: boolean
   revenueDeduction: number
   profitDeduction: number
+  deductionEntries: RevenueDeduction[]
   netProfit: number
   completedSales: number
   voidedSales: number

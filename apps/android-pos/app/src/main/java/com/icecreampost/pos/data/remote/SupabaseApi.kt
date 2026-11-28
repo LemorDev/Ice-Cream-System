@@ -2,6 +2,7 @@ package com.icecreampost.pos.data.remote
 
 import com.icecreampost.pos.data.remote.dto.ProductDto
 import com.icecreampost.pos.data.remote.dto.PosCatalogRevisionDto
+import com.icecreampost.pos.data.remote.dto.PosNetIncomeDto
 import com.icecreampost.pos.data.remote.dto.LoginRequest
 import com.icecreampost.pos.data.remote.dto.LoginResponse
 import com.icecreampost.pos.data.remote.dto.FingerprintCredentialRequest
@@ -40,6 +41,9 @@ import retrofit2.http.Query
 interface SupabaseApi {
     @POST("rest/v1/rpc/get_pos_catalog_revision")
     suspend fun getCatalogRevision(): PosCatalogRevisionDto
+
+    @POST("rest/v1/rpc/get_pos_net_income")
+    suspend fun getNetIncome(): PosNetIncomeDto
 
     @POST("rest/v1/rpc/login_pos_with_password")
     suspend fun login(@Body request: LoginRequest): List<LoginResponse>

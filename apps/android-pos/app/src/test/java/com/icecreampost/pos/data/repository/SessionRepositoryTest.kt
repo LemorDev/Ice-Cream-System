@@ -48,6 +48,8 @@ class SessionRepositoryTest {
         coEvery { sessionDao.getCurrent() } returns null
         coEvery { businessDayDao.findOpen(any()) } returns null
         every { credentials.readSession(any()) } answers { firstArg() }
+        every { credentials.recordPasswordFailure(any()) } returns
+            "Check the stall code, employee ID, and password. 4 attempts left on this POS."
         repository = SessionRepository(sessionDao, api, tokenStore, deviceIdentity,
             businessDayDao, syncStateDao, credentials)
     }
@@ -277,7 +279,9 @@ class SessionRepositoryTest {
         coEvery { api.login(any()) } throws java.io.IOException("offline")
         val rejected = runCatching { repository.signIn("MAIN-001", "CASHIER01", "wrong password") }.exceptionOrNull()
         org.junit.Assert.assertTrue(rejected is IllegalArgumentException)
-        verify(exactly = 1) { credentials.recordOfflinePasswordFailure(any()) }
+        org.junit.Assert.assertTrue(rejected?.message.orEmpty().contains("4 attempts left"))
+        verify(exactly = 1) { credentials.recordPasswordFailure(any()) }
+        verify(exactly = 1) { credentials.clearPasswordAttempts() }
         coVerify(exactly = 0) { sessionDao.save(any()) }
     }
 
@@ -308,8 +312,44 @@ class SessionRepositoryTest {
             .exceptionOrNull()
 
         org.junit.Assert.assertTrue(rejected is IllegalArgumentException)
+        org.junit.Assert.assertTrue(rejected?.message.orEmpty().contains("4 attempts left"))
         coVerify(exactly = 1) { api.login(any()) }
         coVerify(exactly = 0) { sessionDao.save(any()) }
+        verify(exactly = 1) { credentials.recordPasswordFailure(any()) }
+    }
+
+    @Test
+    fun `cloud authorization failure and cached rejection count once`() = runTest {
+        val cashier = offlineCashier()
+        coEvery { sessionDao.getCurrent() } returns cashier.session()
+        every { credentials.readOfflineCashier() } returns cashier
+        coEvery { api.login(any()) } returns emptyList()
+
+        val rejected = runCatching { repository.signIn("MAIN-001", "CASHIER01", "wrong password") }.exceptionOrNull()
+
+        org.junit.Assert.assertTrue(rejected?.message.orEmpty().contains("4 attempts left"))
+        verify(exactly = 1) { credentials.recordPasswordFailure(any()) }
+        coVerify(exactly = 0) { sessionDao.save(any()) }
+    }
+
+    @Test
+    fun `an offline first sign in does not count as a wrong password`() = runTest {
+        coEvery { api.login(any()) } throws java.io.IOException("offline")
+
+        val rejected = runCatching { repository.signIn("MAIN-001", "CASHIER01", "password") }.exceptionOrNull()
+
+        org.junit.Assert.assertTrue(rejected is java.io.IOException)
+        verify(exactly = 0) { credentials.recordPasswordFailure(any()) }
+    }
+
+    @Test
+    fun `password cooldown prevents another cloud login`() = runTest {
+        every { credentials.checkPasswordAttempts(any()) } throws IllegalArgumentException("0 attempts left on this POS.")
+
+        val rejected = runCatching { repository.signIn("MAIN-001", "CASHIER01", "password") }.exceptionOrNull()
+
+        org.junit.Assert.assertTrue(rejected?.message.orEmpty().contains("0 attempts left"))
+        coVerify(exactly = 0) { api.login(any()) }
     }
 
     @Test

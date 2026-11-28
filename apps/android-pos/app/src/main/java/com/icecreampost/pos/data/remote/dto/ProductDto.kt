@@ -12,6 +12,7 @@ data class PosCatalogRevisionDto(
     val recipes: List<ProductRecipeDto>,
     @SerialName("add_on_price_cents") val addOnPriceCents: Long? = null,
     @SerialName("closing_stock_counts_supported") val closingStockCountsSupported: Boolean = false,
+    @SerialName("multiple_add_ons_supported") val multipleAddOnsSupported: Boolean = false,
 )
 
 @Serializable

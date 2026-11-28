@@ -67,7 +67,15 @@ begin
   perform public.create_managed_stall('Fresh administrator fixture','PASSKEY-ALLOWED');
 
   perform set_config('role','none',true);
-  update public.app_sessions set admin_verified_at=now()-interval '16 minutes'
+  update public.app_sessions set admin_verified_at=now()-interval '59 minutes'
+    where token_hash=encode(digest(admin_token,'sha256'),'hex');
+  perform set_config('role','anon',true);
+  if public.can_manage_stall(stall) is distinct from true then
+    raise exception 'Administrator verification expired before one hour';
+  end if;
+
+  perform set_config('role','none',true);
+  update public.app_sessions set admin_verified_at=now()-interval '1 hour'
     where token_hash=encode(digest(admin_token,'sha256'),'hex');
   perform set_config('role','anon',true);
   if public.current_app_user_id() is distinct from admin_id or public.can_manage_stall(stall) is distinct from false then

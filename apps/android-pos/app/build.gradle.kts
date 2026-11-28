@@ -16,6 +16,12 @@ plugins {
     alias(libs.plugins.hilt)
 }
 
+val releaseVersionCode = providers.gradleProperty("posReleaseVersionCode").map(String::toInt).orNull
+val releaseVersionName = providers.gradleProperty("posReleaseVersionName").orNull
+require((releaseVersionCode == null) == (releaseVersionName == null)) {
+    "Provide both POS release version properties together."
+}
+
 // Lock the resolved graph that goes into the production APK.
 listOf("productionReleaseCompileClasspath", "productionReleaseRuntimeClasspath").forEach { name ->
     configurations.matching { it.name == name }.configureEach {
@@ -56,8 +62,8 @@ android {
         applicationId = "com.icecreampost.pos"
         minSdk = 26
         targetSdk = 36
-        versionCode = 6
-        versionName = "0.1.5"
+        versionCode = 7
+        versionName = "0.1.6"
     }
 
     flavorDimensions += "environment"
@@ -73,6 +79,8 @@ android {
         }
         create("production") {
             dimension = "environment"
+            releaseVersionCode?.let { versionCode = it }
+            releaseVersionName?.let { versionName = it }
             buildConfigField("String", "APP_ENV", "\"production\"")
             buildConfigField("String", "SUPABASE_URL", "\"${localValue("supabase.production.url")}\"")
             buildConfigField("String", "SUPABASE_ANON_KEY", "\"${localValue("supabase.production.anonKey")}\"")

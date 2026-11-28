@@ -21,13 +21,9 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.icecreampost.pos.data.local.entity.ProductEntity
-import com.icecreampost.pos.data.local.entity.InventoryLedgerEntity
 import com.icecreampost.pos.data.repository.receivedQuantityOrNull
-import com.icecreampost.pos.domain.model.CLOSING_STOCK_COUNT
 import com.icecreampost.pos.ui.PosViewModel
 import com.icecreampost.pos.ui.component.*
-import java.time.LocalDate
-import java.time.ZoneId
 
 private enum class StockFilter(val title: String, val productType: String?) {
     All("All items", null),
@@ -35,11 +31,8 @@ private enum class StockFilter(val title: String, val productType: String?) {
     Ingredients("Ingredients", "raw"),
 }
 
-private enum class InventoryView(val label: String) { Stock("Stock levels"), Daily("Daily inventory") }
-private enum class InventoryEntryAction(val title: String) { Receive("Select stock to receive"), OpenPowder("Select powder") }
-
 @Composable
-fun InventoryScreen(viewModel: PosViewModel, onCloseDay: () -> Unit) {
+fun InventoryScreen(viewModel: PosViewModel) {
     val products by viewModel.products.collectAsStateWithLifecycle()
     val session by viewModel.session.collectAsStateWithLifecycle()
     val businessDay by viewModel.businessDay.collectAsStateWithLifecycle()
@@ -47,7 +40,6 @@ fun InventoryScreen(viewModel: PosViewModel, onCloseDay: () -> Unit) {
     val error by viewModel.error.collectAsStateWithLifecycle()
     val lowStock by viewModel.lowStockProducts.collectAsStateWithLifecycle()
     val sealedPacks by viewModel.sealedPacks.collectAsStateWithLifecycle()
-    var inventoryView by rememberSaveable { mutableStateOf(InventoryView.Stock) }
     var selectedId by rememberSaveable { mutableStateOf<String?>(null) }
     var search by rememberSaveable { mutableStateOf("") }
     var filter by rememberSaveable { mutableStateOf(StockFilter.All) }
@@ -55,27 +47,14 @@ fun InventoryScreen(viewModel: PosViewModel, onCloseDay: () -> Unit) {
     var notes by rememberSaveable { mutableStateOf("") }
     var success by rememberSaveable { mutableStateOf<String?>(null) }
     var showReceiptConfirmation by rememberSaveable { mutableStateOf(false) }
-    var entryAction by rememberSaveable { mutableStateOf<InventoryEntryAction?>(null) }
+    var showReceivePicker by rememberSaveable { mutableStateOf(false) }
     var openProductId by rememberSaveable { mutableStateOf<String?>(null) }
     var packsToOpen by rememberSaveable { mutableStateOf("1") }
     val stockItems = products.filter { it.stallId == session?.stallId && it.deletedAt == null && it.productType in listOf("raw", "packaging") }
-    val powderProducts = stockItems.filter { it.tracksPowderPacks }
-    val powderAvailable = powderProducts.any { openablePacks(it, sealedPacks[it.id] ?: 0) > 0 }
-    val today = LocalDate.now(ZoneId.of("Asia/Manila"))
-    val inventoryDay = businessDay?.takeIf {
-        it.stallId == session?.stallId && (it.closedAt == null || it.businessDate == today.toString())
+    val activeDay = businessDay?.takeIf {
+        it.stallId == session?.stallId && it.closedAt == null
     }
-    val activeDay = inventoryDay?.takeIf { it.closedAt == null }
     val canRecord = activeDay != null && activeDay.deviceId == session?.deviceId && session?.transferReady == false
-    val date = inventoryDay?.let { LocalDate.parse(it.businessDate) } ?: today
-    val stallId = session?.stallId
-    val dailyEntries = if (inventoryView == InventoryView.Daily && stallId != null) {
-        val entries by remember(stallId, inventoryDay?.id, date) {
-            viewModel.observeDailyStockUpdates(stallId, inventoryDay?.id, date)
-        }.collectAsStateWithLifecycle(initialValue = emptyList())
-        entries
-    } else emptyList()
-    val productsById = remember(products) { products.associateBy { it.id } }
     val lowStockIds = lowStock.mapTo(mutableSetOf()) { it.id }
     val query = search.trim()
     val visible = stockItems.filter {
@@ -83,7 +62,7 @@ fun InventoryScreen(viewModel: PosViewModel, onCloseDay: () -> Unit) {
             (it.name.contains(query, ignoreCase = true) || it.sku.contains(query, ignoreCase = true))
     }.sortedBy { it.name }
     val selected = stockItems.firstOrNull { it.id == selectedId }
-    val openProduct = stockItems.firstOrNull { it.id == openProductId && it.tracksPowderPacks }
+    val openProduct = stockItems.firstOrNull { it.id == openProductId && it.hasPowderOpeningAction() }
 
     fun selectStock(product: ProductEntity) {
         selectedId = product.id
@@ -101,46 +80,58 @@ fun InventoryScreen(viewModel: PosViewModel, onCloseDay: () -> Unit) {
         viewModel.dismissError()
     }
 
-    entryAction?.let { action ->
-        StockItemPicker(
-            action = action,
-            products = if (action == InventoryEntryAction.Receive) stockItems else powderProducts,
-            sealedPacks = sealedPacks,
+    if (showReceivePicker) {
+        ReceiveStockPicker(
+            products = stockItems,
             enabled = !busy && canRecord,
-            onDismiss = { entryAction = null },
+            onDismiss = { showReceivePicker = false },
             onSelect = { product ->
-                entryAction = null
-                if (action == InventoryEntryAction.Receive) selectStock(product) else selectPowder(product)
+                showReceivePicker = false
+                selectStock(product)
             },
         )
     }
     if (openProduct != null) {
         val sealed = sealedPacks[openProduct.id] ?: 0
         val available = openablePacks(openProduct, sealed)
+        val issue = powderOpeningIssue(openProduct, sealed, available, canRecord)
         val unitsPerPack = openProduct.packSize * openProduct.conversionRate
         val parsed = packsToOpen.toIntOrNull()?.takeIf { it in 1..available }
         AlertDialog(
             onDismissRequest = { if (!busy) openProductId = null },
-            title = { Text("Record powder opening") },
+            title = { Text("Open powder pack") },
             text = {
                 Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(openProduct.name, style = MaterialTheme.typography.titleMedium)
-                    Text("$sealed sealed packs in stock")
-                    OutlinedTextField(packsToOpen, { packsToOpen = it }, label = { Text("Packs to open") },
-                        enabled = !busy, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        isError = packsToOpen.isNotBlank() && parsed == null,
-                        supportingText = { Text(if (available > 0) "Enter a whole number up to $available." else "No sealed packs are available to open.") })
-                    parsed?.let { Text("${sealed - it} sealed packs after opening · ${formatStock(openProduct.unitsInStock - it * unitsPerPack, openProduct.baseUnit)}") }
+                    if (openProduct.tracksPowderPacks) Text("$sealed sealed packs in stock")
+                    if (issue != null) {
+                        Text(issue)
+                    } else {
+                        OutlinedTextField(packsToOpen, { packsToOpen = it }, label = { Text("Packs to open") },
+                            enabled = !busy, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            isError = packsToOpen.isNotBlank() && parsed == null,
+                            supportingText = { Text("Enter a whole number up to $available.") })
+                        parsed?.let { Text("${sealed - it} sealed packs after opening · ${formatStock(openProduct.unitsInStock - it * unitsPerPack, openProduct.baseUnit)}") }
+                    }
                     error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 }
             },
-            confirmButton = { Button(enabled = !busy && canRecord && parsed != null, onClick = {
-                viewModel.openPowderPacks(openProduct.id, parsed!!) {
-                    success = "Recorded $parsed ${if (parsed == 1) "pack" else "packs"} opened for ${openProduct.name}."
-                    openProductId = null
+            confirmButton = {
+                if (issue == null) {
+                    Button(enabled = !busy && parsed != null, onClick = {
+                        val packs = parsed ?: return@Button
+                        viewModel.openPowderPacks(openProduct.id, packs) {
+                            success = "Opened $packs ${if (packs == 1) "pack" else "packs"} of ${openProduct.name}."
+                            openProductId = null
+                        }
+                    }) { Text(if (busy) "Saving…" else "Record opening") }
                 }
-            }) { Text(if (busy) "Saving…" else "Record opening") } },
-            dismissButton = { OutlinedButton(enabled = !busy, onClick = { openProductId = null }) { Text("Cancel") } },
+            },
+            dismissButton = {
+                OutlinedButton(enabled = !busy, onClick = { openProductId = null }) {
+                    Text(if (issue == null) "Cancel" else "Close")
+                }
+            },
         )
     }
     if (selected != null && showReceiptConfirmation) {
@@ -205,55 +196,18 @@ fun InventoryScreen(viewModel: PosViewModel, onCloseDay: () -> Unit) {
             SyncStatusLine(viewModel, Modifier.padding(top = 4.dp), showStatusIndicator = true)
         }
         item {
-            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-                InventoryView.entries.forEachIndexed { index, view ->
-                    SegmentedButton(
-                        selected = inventoryView == view,
-                        onClick = { inventoryView = view },
-                        shape = SegmentedButtonDefaults.itemShape(index, InventoryView.entries.size),
-                        modifier = Modifier.heightIn(min = 48.dp),
-                    ) { Text(view.label) }
-                }
-            }
-        }
-        if (inventoryView == InventoryView.Daily) item {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(formatBusinessDate(date.toString()), style = MaterialTheme.typography.titleMedium)
-                if (canRecord) {
-                    Button(onClick = onCloseDay, enabled = !busy,
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Count stock and close") }
-                }
-                val hint = when {
-                    !canRecord -> "Open the operating day on this POS to record stock updates."
-                    powderProducts.isEmpty() -> "Enable powder-pack tracking for the product in IMS to record openings."
-                    !powderAvailable -> "Receive sealed powder packs to record an opening."
-                    else -> null
-                }
-                hint?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
-                OutlinedButton(onClick = { entryAction = InventoryEntryAction.OpenPowder }, enabled = !busy && canRecord && powderAvailable,
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Record powder opening") }
-            }
-        }
-        item {
-            OutlinedButton(onClick = { entryAction = InventoryEntryAction.Receive },
+            OutlinedButton(onClick = { showReceivePicker = true },
                 enabled = !busy && canRecord && stockItems.isNotEmpty(), modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
                 PosIcon(PosSymbol.Add)
                 Spacer(Modifier.width(8.dp))
                 Text("Receive stock")
             }
-            if (inventoryView == InventoryView.Stock && !canRecord) Text("Open the operating day to record stock updates.",
+            if (!canRecord) Text("Open the operating day to record stock updates.",
                 color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
         }
         success?.let { item { Text(it, color = MaterialTheme.colorScheme.secondary, style = MaterialTheme.typography.bodyMedium,
             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) } }
         error?.let { item { Text(it, color = MaterialTheme.colorScheme.error) } }
-        if (inventoryView == InventoryView.Daily) {
-            if (dailyEntries.isEmpty()) item { Text("No stock updates for this operating day.", color = MaterialTheme.colorScheme.onSurfaceVariant) }
-            items(dailyEntries, key = { it.id }) { entry ->
-                DailyInventoryEntry(entry, productsById[entry.productId])
-            }
-            return@LazyColumn
-        }
         item {
             OutlinedTextField(
                 value = search,
@@ -298,12 +252,27 @@ fun InventoryScreen(viewModel: PosViewModel, onCloseDay: () -> Unit) {
                 product = product,
                 lowStock = product.id in lowStockIds,
                 sealed = sealed,
-                canRecord = !busy && canRecord,
+                canReceive = !busy && canRecord,
+                busy = busy,
                 onReceive = { selectStock(product) },
                 onOpenPack = { selectPowder(product) },
             )
         }
     }
+}
+
+private val powderName = Regex("""\bpowder\b""", RegexOption.IGNORE_CASE)
+private val iceCreamPowderFlavor = Regex("""\b(ube|vanilla|vanila)\b""", RegexOption.IGNORE_CASE)
+
+internal fun ProductEntity.hasPowderOpeningAction(): Boolean =
+    tracksPowderPacks || (productType == "raw" && powderName.containsMatchIn(name) && iceCreamPowderFlavor.containsMatchIn(name))
+
+private fun powderOpeningIssue(product: ProductEntity, sealed: Int, available: Int, canRecord: Boolean): String? = when {
+    !product.tracksPowderPacks -> "Ask a system administrator to enable “Deduct powder when opened in POS” in IMS Products and count the sealed packs. Sync this POS after setup."
+    !canRecord -> "Open the operating day on this POS to record a powder opening."
+    sealed <= 0 -> "Receive sealed packs or ask a system administrator to count existing packs in IMS."
+    available == 0 -> "Ask a system administrator to reconcile the sealed pack count and stock in IMS. Then sync this POS."
+    else -> null
 }
 
 private fun openablePacks(product: ProductEntity, sealed: Int): Int {
@@ -313,28 +282,21 @@ private fun openablePacks(product: ProductEntity, sealed: Int): Int {
 }
 
 @Composable
-private fun StockItemPicker(
-    action: InventoryEntryAction,
+private fun ReceiveStockPicker(
     products: List<ProductEntity>,
-    sealedPacks: Map<String, Int>,
     enabled: Boolean,
     onDismiss: () -> Unit,
     onSelect: (ProductEntity) -> Unit,
 ) {
-    val opening = action == InventoryEntryAction.OpenPowder
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(action.title) },
+        title = { Text("Select stock to receive") },
         text = {
             LazyColumn(Modifier.heightIn(max = 280.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 items(products.sortedBy { it.name }, key = { it.id }) { product ->
-                    val sealed = sealedPacks[product.id] ?: 0
-                    OutlinedButton(onClick = { onSelect(product) }, enabled = enabled && (!opening || openablePacks(product, sealed) > 0),
+                    OutlinedButton(onClick = { onSelect(product) }, enabled = enabled,
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(product.name)
-                            if (opening) Text("$sealed sealed packs", style = MaterialTheme.typography.bodySmall)
-                        }
+                        Text(product.name)
                     }
                 }
             }
@@ -344,39 +306,12 @@ private fun StockItemPicker(
 }
 
 @Composable
-private fun DailyInventoryEntry(entry: InventoryLedgerEntity, product: ProductEntity?) {
-    val opening = entry.movementType == "pack_unsealed"
-    val closingCount = entry.movementType == CLOSING_STOCK_COUNT
-    val packs = kotlin.math.abs(entry.sealedPacksDelta)
-    val quantity = if (packs > 0) "$packs ${if (packs == 1) "pack" else "packs"}"
-        else formatStock(kotlin.math.abs(entry.quantityDelta), product?.baseUnit.orEmpty())
-    val syncLabel = when {
-        entry.isSynced -> "Synced"
-        entry.syncError != null -> "Sync needs attention"
-        else -> "Pending sync"
-    }
-    val colors = MaterialTheme.colorScheme
-    Surface(shape = MaterialTheme.shapes.medium, color = colors.surface, border = BorderStroke(1.dp, colors.outlineVariant)) {
-        Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(product?.name ?: "Archived stock item", style = MaterialTheme.typography.titleSmall)
-            Text(when {
-                closingCount -> "Counted ${formatStock(requireNotNull(entry.countedQuantity), requireNotNull(entry.countedUnit))} at closing"
-                opening -> "Opened $quantity"
-                else -> "Received $quantity"
-            })
-            if (!opening && !closingCount) entry.reason?.takeIf { it.isNotBlank() }?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-            Text("${formatReceiptTime(entry.occurredAt)} · $syncLabel", style = MaterialTheme.typography.bodySmall,
-                color = if (!entry.isSynced && entry.syncError != null) colors.error else colors.onSurfaceVariant)
-        }
-    }
-}
-
-@Composable
 private fun StockItemCard(
     product: ProductEntity,
     lowStock: Boolean,
     sealed: Int,
-    canRecord: Boolean,
+    canReceive: Boolean,
+    busy: Boolean,
     onReceive: () -> Unit,
     onOpenPack: () -> Unit,
 ) {
@@ -388,7 +323,7 @@ private fun StockItemCard(
         border = BorderStroke(1.dp, colors.outlineVariant),
     ) {
         Column(Modifier.fillMaxWidth()) {
-            Surface(onClick = onReceive, enabled = canRecord, color = Color.Transparent) {
+            Surface(onClick = onReceive, enabled = canReceive, color = Color.Transparent) {
                 Row(
                     modifier = Modifier.fillMaxWidth().heightIn(min = 72.dp).padding(12.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -419,10 +354,10 @@ private fun StockItemCard(
                     }
                 }
             }
-            if (product.tracksPowderPacks) {
-                TextButton(onClick = onOpenPack, enabled = canRecord && openablePacks(product, sealed) > 0,
+            if (product.hasPowderOpeningAction()) {
+                TextButton(onClick = onOpenPack, enabled = !busy,
                     modifier = Modifier.padding(horizontal = 12.dp).heightIn(min = 48.dp)) {
-                    Text("Open Powder Pack")
+                    Text("Open powder pack")
                 }
             }
         }

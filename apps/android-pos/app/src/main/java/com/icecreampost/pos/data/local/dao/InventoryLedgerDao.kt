@@ -11,13 +11,6 @@ interface InventoryLedgerDao {
     @Query("SELECT * FROM inventory_ledger WHERE deletedAt IS NULL")
     fun observeActive(): Flow<List<InventoryLedgerEntity>>
 
-    @Query("""SELECT * FROM inventory_ledger WHERE stallId = :stallId AND deletedAt IS NULL
-        AND (movementType IN ('receive', 'closing_count') OR (movementType = 'pack_unsealed' AND quantityDelta < 0))
-        AND (businessDayId = :dayId OR ((:dayId IS NULL OR businessDayId IS NULL)
-            AND julianday(occurredAt) >= julianday(:start) AND julianday(occurredAt) < julianday(:end)))
-        ORDER BY julianday(occurredAt) DESC, id""")
-    fun observeDailyStockUpdates(stallId: String, dayId: String?, start: String, end: String): Flow<List<InventoryLedgerEntity>>
-
     @Query("SELECT COALESCE(SUM(sealedPacksDelta), 0) FROM inventory_ledger WHERE productId = :productId AND deletedAt IS NULL")
     suspend fun getSealedPacks(productId: String): Int
     @Query("SELECT * FROM inventory_ledger WHERE referenceId = :transactionId AND movementType = 'sale' AND deletedAt IS NULL ORDER BY productId")

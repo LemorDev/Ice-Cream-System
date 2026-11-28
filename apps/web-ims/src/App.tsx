@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { canAccessWebView, getDefaultView, getNavigation, getViewLabel, type WebView } from './lib/access'
+import { adminVerificationRemaining } from './lib/admin-verification'
 import { listAccessibleStalls, loadWorkspace } from './lib/api'
 import { appEnvironment } from './lib/supabase'
 import { startWorkspaceAutoRefresh } from './lib/live-sync'
@@ -18,6 +19,7 @@ import {
   SystemAdminOverviewScreen,
   OverviewScreen,
   ProductsScreen,
+  type ProductDraft,
   PricingScreen,
   ReceivingScreen,
   ReportsScreen,
@@ -296,8 +298,29 @@ function Workspace({ session, onSignOut, onAdminVerified }: {
   const [amountsVisible, setAmountsVisible] = useState(true)
   const [showSignOutDialog, setShowSignOutDialog] = useState(false)
   const [showPasskey, setShowPasskey] = useState(false)
+  const [verificationExpired, setVerificationExpired] = useState(() => adminVerificationRemaining(session.adminVerifiedAt) === 0)
+  const [productDrafts, setProductDrafts] = useState<Partial<Record<string, ProductDraft>>>({})
   const refreshInFlight = useRef<Promise<void> | null>(null)
   const client = useMemo(() => createSupabaseClient(session.token), [session])
+
+  useEffect(() => {
+    const remaining = adminVerificationRemaining(session.adminVerifiedAt)
+    setVerificationExpired(remaining === 0)
+    if (remaining === 0) return
+    const timeout = window.setTimeout(() => setVerificationExpired(true), remaining)
+    return () => window.clearTimeout(timeout)
+  }, [session.adminVerifiedAt])
+
+  const updateProductDraft = useCallback((stallId: string, update: (draft: ProductDraft | undefined) => ProductDraft | undefined) => {
+    setProductDrafts((current) => {
+      const next = update(current[stallId])
+      if (next === current[stallId]) return current
+      const drafts = { ...current }
+      if (next) drafts[stallId] = next
+      else delete drafts[stallId]
+      return drafts
+    })
+  }, [])
 
   const refreshWorkspace = useCallback((silent = false): Promise<void> => {
     if (refreshInFlight.current) return refreshInFlight.current
@@ -407,7 +430,8 @@ function Workspace({ session, onSignOut, onAdminVerified }: {
     ) : view === 'dataReset' && session.role === 'system_admin' ? (
       <DataResetScreen {...screenProps} />
     ) : view === 'products' ? (
-      <ProductsScreen {...screenProps}
+      <ProductsScreen key={data.stall?.id} {...screenProps}
+        productDraft={data.stall ? productDrafts[data.stall.id] : undefined} updateProductDraft={updateProductDraft}
         passkey={session.role === 'system_admin' ? { token: session.token, onVerified: onAdminVerified } : undefined} />
     ) : view === 'receiving' ? (
       <ReceivingScreen {...screenProps} />
@@ -495,9 +519,11 @@ function Workspace({ session, onSignOut, onAdminVerified }: {
                 onVerified={(verifiedAt) => { onAdminVerified(verifiedAt); setShowPasskey(false) }} />
                 : <div className="flex flex-wrap items-center gap-x-3">
                   <Button className="min-h-11" type="button" variant="ghost" onClick={() => setShowPasskey(true)}>
-                    Verify passkey
+                    {verificationExpired ? 'Verify passkey' : 'Verify again'}
                   </Button>
-                  <p className="text-sm text-slate-600">Admin changes require verification within the last 15 minutes.</p>
+                  <p className="text-sm text-slate-600" role="status">{verificationExpired
+                    ? 'Verify your passkey to make admin changes.'
+                    : 'Admin changes are available for one hour after verification.'}</p>
                 </div>}
             </div>
           )}

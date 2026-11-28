@@ -86,6 +86,7 @@ test('one workspace snapshot loads 1201 sales and only their scoped children', a
 
   const workspace = await loadWorkspace(client, 'main')
 
+  assert.deepEqual(workspace.stall?.overhead_config, [])
   assert.equal(workspace.transactions.length, 1201)
   assert.equal(workspace.transactionItems.length, 1201)
   assert.equal(workspace.transactionItems.some((item) => item.id === 'other-item'), false)

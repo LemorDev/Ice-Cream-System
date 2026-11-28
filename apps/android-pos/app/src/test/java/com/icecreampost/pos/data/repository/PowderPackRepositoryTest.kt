@@ -76,4 +76,13 @@ class PowderPackRepositoryTest {
         assertTrue(entries.isEmpty())
         verify(exactly = 0) { trigger.triggerNow() }
     }
+
+    @Test fun `untracked ube stock cannot be opened as sealed powder packs`() = runTest {
+        coEvery { products.findById("powder") } returns product.copy(name = "Ube Flavor Powder", tracksPowderPacks = false)
+        try { repository.open("powder", 1); fail("Accepted an untracked powder") }
+        catch (_: IllegalArgumentException) { }
+        assertTrue(entries.isEmpty())
+        coVerify(exactly = 0) { products.updateStock(any(), any(), any()) }
+        verify(exactly = 0) { trigger.triggerNow() }
+    }
 }

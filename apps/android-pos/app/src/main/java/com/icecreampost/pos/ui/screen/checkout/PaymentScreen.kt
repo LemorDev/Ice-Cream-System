@@ -102,7 +102,6 @@ fun PaymentScreen(viewModel: PosViewModel, onSuccess: () -> Unit, onBack: () -> 
                         }
                     },
                     prefix = { Text("₱") },
-                    placeholder = { Text("0.00") },
                     modifier = Modifier.fillMaxWidth(),
                     textStyle = MaterialTheme.typography.titleLarge,
                     singleLine = true,

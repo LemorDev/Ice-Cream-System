@@ -26,6 +26,10 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
 import retrofit2.HttpException
 import java.io.IOException
 import java.time.Instant
@@ -33,9 +37,6 @@ import java.util.UUID
 import kotlin.math.roundToLong
 import javax.inject.Inject
 import javax.inject.Singleton
-
-private const val INVALID_CASHIER_LOGIN =
-    "Check the stall code, employee ID, and password. If you’ve tried several times, wait 15 minutes before trying again."
 
 class FingerprintSignInRejectedException : IllegalStateException(
     "Fingerprint sign-in needs to be set up again. Sign in with your password, then enable it in Settings.",
@@ -123,6 +124,7 @@ class SessionRepository @Inject constructor(
         require(stallCode.isNotBlank()) { "Stall code is required." }
         require(employeeId.isNotBlank()) { "Employee ID is required." }
         require(password.isNotEmpty()) { "Password is required." }
+        credentials.checkPasswordAttempts()
         val code = stallCode.trim().uppercase()
         val employee = employeeId.trim().uppercase()
         val cached = readOfflineCashier()
@@ -131,52 +133,64 @@ class SessionRepository @Inject constructor(
             !it.cloudLoginRequired && current?.transferReady != true &&
                 it.stallCode == code && it.employeeId == employee && it.passwordHash != null
         }
-        if (savedPassword != null) {
-            credentials.checkOfflinePasswordAttempts()
-            if (savedPassword.acceptsPassword(code, employee, password)) {
-                return@withLock signInOffline(savedPassword, current)
-            }
-            credentials.recordOfflinePasswordFailure()
+        if (savedPassword != null && savedPassword.acceptsPassword(code, employee, password)) {
+            return@withLock signInOffline(savedPassword, current).also { credentials.clearPasswordAttempts() }
         }
-        try {
-            signInOnline(code, employee, password, requireActivation)
+        val response = try {
+            requestPasswordSession(code, employee, password)
         } catch (error: IOException) {
-            if (savedPassword != null) throw IllegalArgumentException(INVALID_CASHIER_LOGIN)
+            if (savedPassword != null) throw IllegalArgumentException(credentials.recordPasswordFailure(), error)
             val message = if (cached?.cloudLoginRequired == true) "Connect to the internet to verify this cashier again."
                 else "Connect to the internet for the first sign-in on this POS or to switch cashiers."
             throw IOException(message, error)
         }
+        savePasswordSignIn(response, code, employee, password, requireActivation)
     }
 
     suspend fun reconnectCloud(stallCode: String, employeeId: String, password: String): AppSessionEntity =
         sessionLock.withLock {
             val current = sessionDao.getCurrent()?.takeIf { it.isActivated && !it.transferReady }
                 ?: error("Sign in on this activated POS before reconnecting cloud sync.")
-            try {
-                signInOnline(stallCode.trim().uppercase(), employeeId.trim().uppercase(), password,
-                    requireActivation = true, expectedCashier = current)
+            credentials.checkPasswordAttempts()
+            val code = stallCode.trim().uppercase()
+            val employee = employeeId.trim().uppercase()
+            val response = try {
+                requestPasswordSession(code, employee, password)
             } catch (error: IOException) {
                 throw IOException("Connect to the internet to reconnect cloud sync.", error)
             }
+            savePasswordSignIn(response, code, employee, password, requireActivation = true, expectedCashier = current)
         }
 
-    private suspend fun signInOnline(
+    private suspend fun requestPasswordSession(code: String, employee: String, password: String): LoginResponse {
+        val response = try {
+            api.login(LoginRequest(code, employee, password)).firstOrNull()
+        } catch (httpError: HttpException) {
+            when (httpError.code()) {
+                429 -> error("Too many sign-in attempts from this network. Wait a minute and try again.")
+                401, 403 -> {
+                    val body = httpError.response()?.errorBody()?.string().orEmpty()
+                    val details = runCatching { Json.parseToJsonElement(body).jsonObject }.getOrNull()
+                    if ((details?.get("code") as? JsonPrimitive)?.contentOrNull == "28000" ||
+                        (details?.get("message") as? JsonPrimitive)?.contentOrNull == "INVALID_CREDENTIALS") {
+                        throw IllegalArgumentException(credentials.recordPasswordFailure())
+                    }
+                    error("Unable to verify sign-in on this POS. Check the connection and device setup.")
+                }
+                else -> throw httpError
+            }
+        }
+        return response ?: throw IllegalArgumentException(credentials.recordPasswordFailure())
+    }
+
+    private suspend fun savePasswordSignIn(
+        response: LoginResponse,
         code: String,
         employee: String,
         password: String,
         requireActivation: Boolean,
         expectedCashier: AppSessionEntity? = null,
     ): AppSessionEntity {
-        val response = try {
-            api.login(LoginRequest(code, employee, password)).firstOrNull()
-        } catch (httpError: HttpException) {
-            when (httpError.code()) {
-                429 -> error("Too many sign-in attempts from this network. Wait a minute and try again.")
-                401, 403 -> throw IllegalArgumentException(INVALID_CASHIER_LOGIN)
-                else -> throw httpError
-            }
-        }
-        requireNotNull(response) { INVALID_CASHIER_LOGIN }
         if (expectedCashier != null) {
             require(response.userId == expectedCashier.userId && response.stallId == expectedCashier.stallId) {
                 "Use the current cashier account to reconnect cloud sync."
@@ -196,7 +210,7 @@ class SessionRepository @Inject constructor(
             credentials.writeActivationPassword(requireNotNull(signedIn.credentialRef), proof)
             credentials.clearOfflineCashier()
         }
-        credentials.clearOfflinePasswordAttempts()
+        credentials.clearPasswordAttempts()
         return signedIn
     }
 
@@ -247,13 +261,11 @@ class SessionRepository @Inject constructor(
         if (current != null) {
             sessionTokenStore.token = if (current.cloudTokenExpired()) null else
                 current.credentialRef?.let(credentials::readSession)
-            credentials.clearOfflinePasswordAttempts()
             return current
         }
         sessionTokenStore.token = null
         val session = cashier.session()
         sessionDao.save(session)
-        credentials.clearOfflinePasswordAttempts()
         return session
     }
 

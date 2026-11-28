@@ -5,7 +5,7 @@ import { appEnvironment } from './lib/supabase'
 import { addInventoryEntry, adminCloseOpenBusinessDay, archiveCategory, archiveProduct, authorizePosRecovery, createCategory, createDeviceActivation, createManagedStall, getOverheadForStall, getPosDeviceStatus, getStockByProduct, getTransactionReceiptItems, listManagedUsers, resetClosedOperatingDay, resetStockLevels, resetTransactionsAndRevenue, revokePendingPosActivation, reviewPosRecovery, saveManagedUser, saveProduct, saveProductWithRecipe, setOwnerStalls, setPowderSealedPacks, setStockOnHand, updateStall, uploadProductImage, validateProductImage } from './lib/api'
 import type { PosDeviceStatus } from './lib/api'
 import type { WebView } from './lib/access'
-import { getDashboardMetrics, getDailyProfitReport, calculateDailyOverhead, DEFAULT_OVERHEAD_ITEMS, formatDateRangeLabel, getBusinessDateKey, getProductPerformance, getRevenueTrend, shiftDateKey, transactionBusinessDate } from './lib/dashboard'
+import { getDashboardMetrics, getDailyProfitReport, calculateDailyOverhead, DEFAULT_OVERHEAD_ITEMS, formatDateRangeLabel, getBusinessDateKey, getNetIncomeBreakdown, getProductPerformance, getRevenueTrend, shiftDateKey, transactionBusinessDate } from './lib/dashboard'
 import { downloadCsv } from './lib/export'
 import { formatFinancialAmount, formatUnitCostAmount } from './lib/privacy'
 import { getDailyReconciliation, recipeCost, unitCost } from './lib/recipes'
@@ -14,7 +14,9 @@ import { receivedBaseUnits, targetBaseUnits } from './lib/inventory-units'
 import type { ManagedUser, OverheadItem, Product, Stall, TransactionItem, WorkspaceData } from './lib/types'
 import { Badge, Button, ConfirmationDialog, DeleteIcon, EditIcon, EmptyState, Input, Notice, OverheadIcon, Panel, Select, Table, TableCell, TableHead, Textarea } from './components/ui'
 import { HorizontalBarChart, RevenueTrendChart } from './components/charts'
+import { getSalesReportRange, type SalesReportPeriod } from './lib/reporting-period'
 import { AdminPasskeyForm } from './components/AdminPasskeyForm'
+import { NetIncomeAnalytics } from './components/NetIncomeAnalytics'
 
 const dateTime = new Intl.DateTimeFormat('en-PH', { dateStyle: 'medium', timeStyle: 'short' })
 
@@ -52,20 +54,17 @@ export function OverviewScreen({ data, onNavigate, amountsVisible }: ScreenProps
 export function OwnerDashboardScreen({ data, onNavigate, amountsVisible }: ScreenProps & { onNavigate: (view: WebView) => void }) {
   const money = (value: number) => formatFinancialAmount(value, amountsVisible)
   const today = data.businessDays.find((day) => day.closed_at === null)?.business_date ?? getBusinessDateKey()
-  const yesterday = shiftDateKey(today, -1)
   const weekStart = shiftDateKey(today, -6)
   const trend = useMemo(() => getRevenueTrend(data.transactions, weekStart, today), [data.transactions, today, weekStart])
   const todayPoint = trend.at(-1) ?? { revenue: 0, orders: 0 }
-  const yesterdayRevenue = data.transactions
-    .filter((transaction) => transaction.status === 'completed' && transactionBusinessDate(transaction) === yesterday)
-    .reduce((sum, transaction) => sum + transaction.total_amount, 0)
+  const yesterdayRevenue = trend.at(-2)?.revenue ?? 0
   const weekRevenue = trend.reduce((sum, point) => sum + point.revenue, 0)
   const weekOrders = trend.reduce((sum, point) => sum + point.orders, 0)
   const averageSale = weekOrders > 0 ? weekRevenue / weekOrders : 0
   const change = yesterdayRevenue > 0 ? ((todayPoint.revenue - yesterdayRevenue) / yesterdayRevenue) * 100 : null
   const products = useMemo(
-    () => getProductPerformance(data.transactions, data.transactionItems, weekStart, today),
-    [data.transactionItems, data.transactions, today, weekStart],
+    () => getProductPerformance(data.transactions, data.transactionItems, weekStart, today, data.products),
+    [data.products, data.transactionItems, data.transactions, today, weekStart],
   )
   const openDay = data.businessDays.find((day) => day.closed_at === null)
   const recentSales = data.transactions.slice(0, 5)
@@ -98,7 +97,7 @@ export function OwnerDashboardScreen({ data, onNavigate, amountsVisible }: Scree
 
       <div className="grid gap-5 lg:grid-cols-2">
         <Panel title="Top products" description="Highest product revenue in the last seven days." action={<Button variant="ghost" onClick={() => onNavigate('productReport')}>Full report</Button>}>
-          <HorizontalBarChart items={products.slice(0, 5).map((product) => ({ label: product.name, value: product.revenue, detail: `${product.unitsSold.toLocaleString()} units` }))} formatValue={(value) => money(value)} />
+          <HorizontalBarChart items={products.slice(0, 5).map((product) => ({ id: product.id, label: product.name, value: product.revenue, detail: `${product.unitsSold.toLocaleString()} units` }))} formatValue={(value) => money(value)} />
         </Panel>
         <Panel title="Recent sales" description="Latest POS activity after synchronization.">
           {recentSales.length === 0 ? <EmptyState title="No sales yet" description="Transactions will appear after the POS completes and syncs a sale." /> : <div className="divide-y divide-slate-100">{recentSales.map((transaction) => <div className="flex items-center justify-between gap-3 py-3 first:pt-0 last:pb-0" key={transaction.id}><div className="min-w-0"><p className="truncate text-sm font-semibold text-[#39235f]">{transaction.receipt_number}</p><p className="mt-0.5 text-xs text-slate-400">{dateTime.format(new Date(transaction.occurred_at))}</p></div><div className="text-right"><p className="text-sm font-bold text-[#220046]">{money(transaction.total_amount)}</p><Badge tone={transaction.status === 'completed' ? 'success' : 'warning'}>{transaction.status}</Badge></div></div>)}</div>}
@@ -176,13 +175,17 @@ export function SystemAdminOverviewScreen({ client, data, stalls, onError, onNav
   )
 }
 
+type OverheadItemDraft = Omit<OverheadItem, 'dailyRate'> & { dailyRate: string }
+const toOverheadDrafts = (items: OverheadItem[]): OverheadItemDraft[] =>
+  items.map((item) => ({ ...item, dailyRate: String(item.dailyRate) }))
+
 export function StallScreen({ client, data, onRefresh, onError, amountsVisible }: ScreenProps) {
   const money = (value: number) => formatFinancialAmount(value, amountsVisible)
   const stall = data.stall
   const [name, setName] = useState(stall?.name ?? '')
   const [code, setCode] = useState(stall?.code ?? '')
-  const [overheadItems, setOverheadItems] = useState<OverheadItem[]>(() =>
-    stall?.overhead_config?.length ? stall.overhead_config : DEFAULT_OVERHEAD_ITEMS,
+  const [overheadItems, setOverheadItems] = useState<OverheadItemDraft[]>(() =>
+    toOverheadDrafts(stall?.overhead_config?.length ? stall.overhead_config : DEFAULT_OVERHEAD_ITEMS),
   )
   const [message, setMessage] = useState('')
   const [saving, setSaving] = useState(false)
@@ -203,14 +206,14 @@ export function StallScreen({ client, data, onRefresh, onError, amountsVisible }
     hasUnsavedChanges.current = false
     setName(persistedName)
     setCode(persistedCode)
-    setOverheadItems(JSON.parse(persistedOverhead) as OverheadItem[])
+    setOverheadItems(toOverheadDrafts(JSON.parse(persistedOverhead) as OverheadItem[]))
   }, [stallId, persistedName, persistedCode, persistedOverhead])
 
-  const totalDailyOverhead = calculateDailyOverhead(overheadItems)
+  const totalDailyOverhead = calculateDailyOverhead(overheadItems.map((item) => ({ ...item, dailyRate: Number(item.dailyRate) || 0 })))
 
-  function updateItem(index: number, field: keyof OverheadItem, value: string | number) {
+  function updateItem(index: number, field: keyof OverheadItemDraft, value: string) {
     setOverheadItems((current) =>
-      current.map((item, i) => (i === index ? { ...item, [field]: field === 'dailyRate' ? Number(value) || 0 : value } : item)),
+      current.map((item, i) => (i === index ? { ...item, [field]: value } : item)),
     )
   }
 
@@ -221,7 +224,7 @@ export function StallScreen({ client, data, onRefresh, onError, amountsVisible }
       {
         key: `custom_${Date.now()}`,
         label: 'New expense item',
-        dailyRate: 0,
+        dailyRate: '',
         icon: 'custom',
         description: 'Daily operational cost',
       },
@@ -239,7 +242,7 @@ export function StallScreen({ client, data, onRefresh, onError, amountsVisible }
 
   function resetToDefaults() {
     hasUnsavedChanges.current = true
-    setOverheadItems(DEFAULT_OVERHEAD_ITEMS)
+    setOverheadItems(toOverheadDrafts(DEFAULT_OVERHEAD_ITEMS))
     setMessage('Reset overhead to standard defaults (₱743.33/day). Remember to save.')
   }
 
@@ -255,12 +258,12 @@ export function StallScreen({ client, data, onRefresh, onError, amountsVisible }
       const updated = await updateStall(client, stall.id, {
         name: name.trim(),
         code: code.trim().toUpperCase(),
-        overhead_config: overheadItems,
+        overhead_config: overheadItems.map((item) => ({ ...item, dailyRate: Number(item.dailyRate) || 0 })),
       })
       hasUnsavedChanges.current = false
       setName(updated.name)
       setCode(updated.code)
-      setOverheadItems(getOverheadForStall(updated))
+      setOverheadItems(toOverheadDrafts(getOverheadForStall(updated)))
       setMessage('Stall settings and overhead saved successfully.')
       await onRefresh()
     } catch (error) {
@@ -542,16 +545,33 @@ export function DataResetScreen({ client, data, onRefresh, onError, amountsVisib
   </div>
 }
 
-type ProductFormValues = { image_url: string; name: string; unit: string; category_id: string; sell_category: string; menu_group: string; serving_type: NonNullable<Product['serving_type']> | ''; serving_size: string; sale_price: string; cost_price: string; purchase_unit_name: string; purchase_quantity: string; pack_size: string; conversion_rate: string; low_stock_threshold: string; tracks_powder_packs: boolean; count_at_closing: boolean; amounts_visible: boolean; is_sellable: boolean; product_type: Product['product_type'] | ''; base_unit: Product['base_unit'] }
-const emptyProduct: ProductFormValues = { image_url: '', name: '', unit: 'piece', category_id: '', sell_category: '', menu_group: '', serving_type: '', serving_size: '', sale_price: '0', cost_price: '0', purchase_unit_name: 'Pack', purchase_quantity: '1', pack_size: '1', conversion_rate: '1', low_stock_threshold: '0', tracks_powder_packs: false, count_at_closing: false, amounts_visible: true, is_sellable: false, product_type: '', base_unit: 'piece' }
+type ProductFormValues = { image_url: string; name: string; unit: string; category_id: string; sell_category: string; menu_group: string; serving_type: NonNullable<Product['serving_type']> | ''; serving_size: string; sale_price: string; cost_price: string; purchase_unit_name: string; purchase_quantity: string; pack_size: string; conversion_rate: string; low_stock_threshold: string; tracks_powder_packs: boolean; count_at_closing: boolean; is_sellable: boolean; product_type: Product['product_type'] | ''; base_unit: Product['base_unit'] }
+const emptyProduct: ProductFormValues = { image_url: '', name: '', unit: 'piece', category_id: '', sell_category: '', menu_group: '', serving_type: '', serving_size: '', sale_price: '', cost_price: '', purchase_unit_name: 'Pack', purchase_quantity: '1', pack_size: '1', conversion_rate: '1', low_stock_threshold: '', tracks_powder_packs: false, count_at_closing: false, is_sellable: false, product_type: '', base_unit: 'piece' }
+
+function scaleOptionalNumberDraft(value: string, factor: number) {
+  if (!value.trim()) return ''
+  const numericValue = Number(value)
+  return Number.isFinite(numericValue) ? String(numericValue * factor) : value
+}
+
+type RecipeDraftLine = { ingredient_product_id: string; quantity: string }
+
+export type ProductDraft = {
+  form: ProductFormValues
+  imageFile: File | null
+  recipeLines: RecipeDraftLine[]
+  requestId?: string
+}
+
+const emptyProductDraft: ProductDraft = { form: emptyProduct, imageFile: null, recipeLines: [] }
 const cupSizes = ['6 oz', '12 oz', '16 oz']
 
-function ProductFormFields({ form, setField, categories, sellCategories, menuGroups }: { form: ProductFormValues; setField: (field: keyof ProductFormValues, value: string | boolean) => void; categories: WorkspaceData['categories']; sellCategories: string[]; menuGroups: string[] }) {
+function ProductFormFields({ form, setField, categories, sellCategories, menuGroups, amountsVisible }: { form: ProductFormValues; setField: (field: keyof ProductFormValues, value: string | boolean) => void; categories: WorkspaceData['categories']; sellCategories: string[]; menuGroups: string[]; amountsVisible: boolean }) {
   const stockItem = form.product_type === 'raw' || form.product_type === 'packaging'
   const purchaseQuantity = Number(form.purchase_quantity)
   const validPurchaseQuantity = Number.isFinite(purchaseQuantity) && purchaseQuantity > 0
   const purchaseUnitCost = Number(form.cost_price)
-  const validPreview = validPurchaseQuantity && Number.isFinite(purchaseUnitCost) && purchaseUnitCost >= 0
+  const validPreview = validPurchaseQuantity && form.cost_price.trim() !== '' && Number.isFinite(purchaseUnitCost) && purchaseUnitCost >= 0
   const baseUnitCost = validPreview ? purchaseUnitCost / purchaseQuantity : 0
   const purchaseUnitName = form.purchase_unit_name.trim() || 'purchase unit'
   const quantityLabel = form.tracks_powder_packs ? `Quantity per pack (${form.base_unit})` : form.base_unit === 'piece' ? `Items per Purchase Unit (pcs per ${purchaseUnitName})` : form.base_unit === 'g' ? 'Quantity per Purchase Unit (grams)' : 'Quantity per Purchase Unit (ml)'
@@ -588,12 +608,12 @@ function ProductFormFields({ form, setField, categories, sellCategories, menuGro
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2"><Input label="Purchase Unit Name" placeholder="Box, Sleeve, Pack, Case" value={form.purchase_unit_name} onChange={(event) => setField('purchase_unit_name', event.target.value)} disabled={form.tracks_powder_packs} required /><Input label="Purchase Unit Cost" type="number" min="0" step="0.0001" value={form.cost_price} onChange={(event) => setField('cost_price', event.target.value)} required /></div>
       {form.product_type === 'raw' && ['g', 'piece'].includes(form.base_unit) && <label className="flex items-center gap-2 text-sm font-medium text-[#39235f]"><input type="checkbox" checked={form.tracks_powder_packs} onChange={(event) => setField('tracks_powder_packs', event.target.checked)} /> Deduct powder when opened in POS</label>}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2"><Input label={quantityLabel} type="number" min="0.001" step="0.001" value={form.purchase_quantity} onChange={(event) => setField('purchase_quantity', event.target.value)} required /><Input label={`Low-stock threshold (${form.tracks_powder_packs ? 'packs' : form.base_unit})`} type="number" min="0" step="0.001" value={form.low_stock_threshold} onChange={(event) => setField('low_stock_threshold', event.target.value)} /></div>
-      {form.tracks_powder_packs && <p className="text-xs text-slate-500">Alerts when recorded powder stock is at or below {Number(form.low_stock_threshold).toLocaleString()} packs. Each pack is {form.base_unit === 'piece' ? 'one piece' : '1,000g'}.</p>}
+      {form.tracks_powder_packs && <p className="text-xs text-slate-500">{form.low_stock_threshold.trim() ? `Alerts when recorded powder stock is at or below ${Number(form.low_stock_threshold).toLocaleString()} packs.` : 'Enter a low-stock threshold to enable pack alerts.'} Each pack is {form.base_unit === 'piece' ? 'one piece' : '1,000g'}.</p>}
       <label className="flex min-h-11 items-center gap-2 text-sm font-medium text-[#39235f]">
         <input type="checkbox" checked={form.count_at_closing} onChange={(event) => setField('count_at_closing', event.target.checked)} />
         Require a physical count when the cashier closes the POS
       </label>
-      <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-3 text-sm text-emerald-900"><p className="font-semibold">Conversion Summary</p>{validPreview ? <p className="mt-1">1 {purchaseUnitName} = {purchaseQuantity.toLocaleString()} {form.base_unit}. Receiving 1 {purchaseUnitName} will add <strong>{purchaseQuantity.toLocaleString()} {form.base_unit}</strong> to inventory at <strong>{formatUnitCostAmount(baseUnitCost, form.amounts_visible)} / {form.base_unit}</strong>.</p> : <p className="mt-1">Enter a valid quantity and purchase cost to preview the conversion.</p>}</div>
+      <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-3 text-sm text-emerald-900"><p className="font-semibold">Conversion Summary</p>{validPreview ? <p className="mt-1">1 {purchaseUnitName} = {purchaseQuantity.toLocaleString()} {form.base_unit}. Receiving 1 {purchaseUnitName} will add <strong>{purchaseQuantity.toLocaleString()} {form.base_unit}</strong> to inventory at <strong>{formatUnitCostAmount(baseUnitCost, amountsVisible)} / {form.base_unit}</strong>.</p> : <p className="mt-1">Enter a valid quantity and purchase cost to preview the conversion.</p>}</div>
     </>}
   </>
 }
@@ -803,27 +823,48 @@ function PowderCountDialog({ product, stockOnHand, sealedPacks, onCancel, onSave
   return <div className="fixed inset-0 z-[80] flex items-center justify-center bg-[#18002f]/55 p-4"><section role="dialog" aria-modal="true" aria-labelledby="powder-count-title" className="w-full max-w-md rounded-2xl bg-white p-5 shadow-2xl"><h2 id="powder-count-title" className="text-lg font-bold">Count sealed packs: {product.name}</h2><p className="mt-2 text-sm text-slate-600">Total stock is {stockOnHand.toLocaleString()} {product.base_unit}. Use this count to reconcile sealed packs. Record new openings in POS to deduct stock.</p><form className="mt-4 space-y-4" onSubmit={(event) => void submit(event)}><Input label="Sealed packs" type="number" min="0" max={maximum} step="1" value={count} onChange={(event) => setCount(event.target.value)} required />{error && <Notice>{error}</Notice>}<div className="flex justify-end gap-2"><Button type="button" variant="ghost" disabled={busy} onClick={onCancel}>Cancel</Button><Button disabled={busy}>{busy ? 'Saving…' : 'Save count'}</Button></div></form></section></div>
 }
 
-export function ProductsScreen({ client, data, onRefresh, onError, amountsVisible, passkey }: ScreenProps & {
+export function ProductsScreen({ client, data, onRefresh, onError, amountsVisible, passkey, productDraft, updateProductDraft }: ScreenProps & {
   passkey?: { token: string; onVerified: (verifiedAt: string) => void }
+  productDraft?: ProductDraft
+  updateProductDraft: (stallId: string, update: (draft: ProductDraft | undefined) => ProductDraft | undefined) => void
 }) {
   const money = (value: number) => formatFinancialAmount(value, amountsVisible)
   const unitMoney = (value: number) => formatUnitCostAmount(value, amountsVisible)
-  const [form, setForm] = useState(emptyProduct)
-  const [imageFile, setImageFile] = useState<File | null>(null)
+  const stallId = data.stall?.id
+  const [editingId, setEditingId] = useState<string>()
+  const [productModalOpen, setProductModalOpen] = useState(false)
+  const [editDraft, setEditDraft] = useState(emptyProductDraft)
+  const draft = editingId ? editDraft : productDraft ?? emptyProductDraft
+  const { form, imageFile, recipeLines } = draft
+
+  function updateDraft(update: (current: ProductDraft) => ProductDraft) {
+    if (editingId) setEditDraft(update)
+    else if (stallId) updateProductDraft(stallId, (current) => update(current ?? emptyProductDraft))
+  }
+
+  function setRecipeLines(update: (current: RecipeDraftLine[]) => RecipeDraftLine[]) {
+    updateDraft((current) => ({ ...current, recipeLines: update(current.recipeLines) }))
+  }
+
   const [imagePreview, setImagePreview] = useState('')
   useEffect(() => {
-    if (!imageFile) { setImagePreview(''); return }
+    if (!productModalOpen || !imageFile) { setImagePreview(''); return }
     const url = URL.createObjectURL(imageFile)
     setImagePreview(url)
     return () => URL.revokeObjectURL(url)
-  }, [imageFile])
+  }, [imageFile, productModalOpen])
   function selectImage(file: File | undefined) {
     if (!file) return
-    try { validateProductImage(file); setImageFile(file); setMessage('') }
+    try {
+      validateProductImage(file)
+      updateDraft((current) => ({ ...current, imageFile: file }))
+      setMessage('')
+    }
     catch (error) { setMessage(getErrorMessage(error)) }
   }
-  const [editingId, setEditingId] = useState<string>()
-  const [productModalOpen, setProductModalOpen] = useState(false)
+  function removeImage() {
+    updateDraft((current) => ({ ...current, imageFile: null, form: { ...current.form, image_url: '' } }))
+  }
   const [showSaveVerification, setShowSaveVerification] = useState(false)
   const saveVerification = useRef<HTMLDivElement>(null)
   useEffect(() => {
@@ -838,10 +879,8 @@ export function ProductsScreen({ client, data, onRefresh, onError, amountsVisibl
   const [deletingProductId, setDeletingProductId] = useState<string>()
   const [pendingDelete, setPendingDelete] = useState<{ kind: 'product' | 'flavor'; id: string; name: string }>()
   const [saving, setSaving] = useState(false)
-  const productRequestId = useRef<string | null>(null)
   const submittingProduct = useRef(false)
   const [countProduct, setCountProduct] = useState<Product | null>(null)
-  const [recipeLines, setRecipeLines] = useState<Array<{ ingredient_product_id: string; quantity: string }>>([])
   const sellCategories = [...new Set(['Cup', 'Cone', ...data.products.map((product) => product.sell_category?.trim() ?? '').filter(Boolean)])].sort((a, b) => a.localeCompare(b))
   const menuGroups = [...new Set(data.products.flatMap((product) => product.menu_group ? [product.menu_group] : []))].sort((a, b) => a.localeCompare(b))
   const stock = getStockByProduct(data.inventory)
@@ -864,24 +903,67 @@ export function ProductsScreen({ client, data, onRefresh, onError, amountsVisibl
   }
   const filtered = data.products.filter((product) => productMatchesType(product, typeFilter) &&
     `${product.name} ${product.sku} ${optionDetails(product)}`.toLowerCase().includes(search.trim().toLowerCase()))
-  useEffect(() => { setForm((current) => current.amounts_visible === amountsVisible ? current : { ...current, amounts_visible: amountsVisible }) }, [amountsVisible])
-  function setField(field: keyof typeof emptyProduct, value: string | boolean) {
-    setForm((current) => {
+  function setField(field: keyof ProductFormValues, value: string | boolean) {
+    updateDraft((draft) => {
+      const current = draft.form
       if (field === 'serving_type') {
-        return { ...current, serving_type: value as ProductFormValues['serving_type'], serving_size: '' }
+        return { ...draft, form: { ...current, serving_type: value as ProductFormValues['serving_type'], serving_size: '' } }
       }
       if (field === 'base_unit') {
-        return { ...current, base_unit: value as Product['base_unit'], unit: value as Product['base_unit'], tracks_powder_packs: false, low_stock_threshold: current.tracks_powder_packs ? '0' : current.low_stock_threshold, pack_size: value === 'piece' ? '1' : current.purchase_quantity, conversion_rate: value === 'piece' ? current.purchase_quantity : '1' }
+        return { ...draft, form: { ...current, base_unit: value as Product['base_unit'], unit: value as Product['base_unit'], tracks_powder_packs: false, low_stock_threshold: current.tracks_powder_packs ? '' : current.low_stock_threshold, pack_size: value === 'piece' ? '1' : current.purchase_quantity, conversion_rate: value === 'piece' ? current.purchase_quantity : '1' } }
       }
-      if (field === 'product_type' && value !== 'raw' && current.tracks_powder_packs) return { ...current, product_type: value as Product['product_type'], tracks_powder_packs: false, low_stock_threshold: String(Number(current.low_stock_threshold) * (current.base_unit === 'g' ? 1000 : 1)) }
-      if (field === 'tracks_powder_packs') return { ...current, tracks_powder_packs: Boolean(value), purchase_unit_name: value ? 'Pack' : current.purchase_unit_name, purchase_quantity: value ? (current.base_unit === 'g' ? '1000' : '1') : current.purchase_quantity, pack_size: value ? (current.base_unit === 'g' ? '1000' : '1') : current.pack_size, low_stock_threshold: String(Number(current.low_stock_threshold) * (current.base_unit === 'g' ? (value ? 0.001 : 1000) : 1)) }
-      if (field === 'purchase_quantity') return { ...current, purchase_quantity: String(value), pack_size: current.base_unit === 'piece' ? '1' : String(value), conversion_rate: current.base_unit === 'piece' ? String(value) : '1' }
-      return { ...current, [field]: value }
+      if (field === 'product_type' && value !== 'raw' && current.tracks_powder_packs) return { ...draft, form: { ...current, product_type: value as Product['product_type'], tracks_powder_packs: false, low_stock_threshold: scaleOptionalNumberDraft(current.low_stock_threshold, current.base_unit === 'g' ? 1000 : 1) } }
+      if (field === 'tracks_powder_packs') return { ...draft, form: { ...current, tracks_powder_packs: Boolean(value), purchase_unit_name: value ? 'Pack' : current.purchase_unit_name, purchase_quantity: value ? (current.base_unit === 'g' ? '1000' : '1') : current.purchase_quantity, pack_size: value ? (current.base_unit === 'g' ? '1000' : '1') : current.pack_size, low_stock_threshold: scaleOptionalNumberDraft(current.low_stock_threshold, current.base_unit === 'g' ? (value ? 0.001 : 1000) : 1) } }
+      if (field === 'purchase_quantity') return { ...draft, form: { ...current, purchase_quantity: String(value), pack_size: current.base_unit === 'piece' ? '1' : String(value), conversion_rate: current.base_unit === 'piece' ? String(value) : '1' } }
+      return { ...draft, form: { ...current, [field]: value } }
     })
   }
-  function openAddProduct() { setImageFile(null); setEditingId(undefined); setForm({ ...emptyProduct, amounts_visible: amountsVisible }); setRecipeLines([]); setMessage(''); setProductModalOpen(true) }
-  function edit(product: Product) { setImageFile(null); const purchaseQuantity = product.pack_size * product.conversion_rate; setEditingId(product.id); setForm({ image_url: product.image_url ?? '', name: product.name, unit: product.unit, category_id: product.category_id ?? '', sell_category: product.sell_category ?? data.categories.find((category) => category.id === product.category_id)?.name ?? '', menu_group: product.menu_group ?? '', serving_type: product.serving_type ?? '', serving_size: product.serving_size ?? '', sale_price: String(product.sale_price), cost_price: String(product.cost_price), purchase_unit_name: product.purchase_unit_name ?? 'Pack', purchase_quantity: String(purchaseQuantity), pack_size: String(product.base_unit === 'piece' ? 1 : purchaseQuantity), conversion_rate: String(product.base_unit === 'piece' ? purchaseQuantity : 1), low_stock_threshold: String(product.tracks_powder_packs ? product.low_stock_threshold / product.pack_size : product.low_stock_threshold), tracks_powder_packs: Boolean(product.tracks_powder_packs), count_at_closing: Boolean(product.count_at_closing), amounts_visible: amountsVisible, is_sellable: product.is_sellable, product_type: product.product_type, base_unit: product.base_unit }); setRecipeLines(data.recipes.filter((recipe) => recipe.parent_product_id === product.id).map((recipe) => ({ ingredient_product_id: recipe.ingredient_product_id, quantity: String(recipe.quantity) }))); setMessage(''); setProductModalOpen(true) }
-  const closeProductModal = useCallback(() => { if (saving) return; productRequestId.current = null; setImageFile(null); setProductModalOpen(false); setShowSaveVerification(false); setEditingId(undefined); setForm(emptyProduct); setMessage('') }, [saving])
+  function openAddProduct() {
+    setEditingId(undefined)
+    setMessage('')
+    setProductModalOpen(true)
+  }
+
+  function edit(product: Product) {
+    const purchaseQuantity = product.pack_size * product.conversion_rate
+    setEditDraft({
+      form: {
+        image_url: product.image_url ?? '', name: product.name, unit: product.unit,
+        category_id: product.category_id ?? '',
+        sell_category: product.sell_category ?? data.categories.find((category) => category.id === product.category_id)?.name ?? '',
+        menu_group: product.menu_group ?? '', serving_type: product.serving_type ?? '', serving_size: product.serving_size ?? '',
+        sale_price: String(product.sale_price), cost_price: String(product.cost_price), purchase_unit_name: product.purchase_unit_name ?? 'Pack',
+        purchase_quantity: String(purchaseQuantity), pack_size: String(product.base_unit === 'piece' ? 1 : purchaseQuantity),
+        conversion_rate: String(product.base_unit === 'piece' ? purchaseQuantity : 1),
+        low_stock_threshold: String(product.tracks_powder_packs ? product.low_stock_threshold / product.pack_size : product.low_stock_threshold),
+        tracks_powder_packs: Boolean(product.tracks_powder_packs), count_at_closing: Boolean(product.count_at_closing),
+        is_sellable: product.is_sellable, product_type: product.product_type, base_unit: product.base_unit,
+      },
+      imageFile: null,
+      recipeLines: data.recipes.filter((recipe) => recipe.parent_product_id === product.id)
+        .map((recipe) => ({ ingredient_product_id: recipe.ingredient_product_id, quantity: String(recipe.quantity) })),
+    })
+    setEditingId(product.id)
+    setMessage('')
+    setProductModalOpen(true)
+  }
+
+  const resetProductModal = useCallback(() => {
+    setProductModalOpen(false)
+    setShowSaveVerification(false)
+    setEditingId(undefined)
+    setEditDraft(emptyProductDraft)
+    setMessage('')
+  }, [])
+  const closeProductModal = useCallback(() => {
+    if (!submittingProduct.current) resetProductModal()
+  }, [resetProductModal])
+
+  function discardProductDraft() {
+    if (!stallId || editingId || submittingProduct.current) return
+    updateProductDraft(stallId, () => undefined)
+    resetProductModal()
+  }
   async function submit(event: FormEvent) {
     event.preventDefault(); if (submittingProduct.current || showSaveVerification) return; setMessage('')
     if (!form.product_type) { setMessage('Choose whether this product is a sellable menu item, raw ingredient, or packaging.'); return }
@@ -914,12 +996,28 @@ export function ProductsScreen({ client, data, onRefresh, onError, amountsVisibl
     submittingProduct.current = true
     setSaving(true)
     try {
-      if (!data.stall) throw new Error('Select a stall before saving a product.')
-      const imageUrl = imageFile ? await uploadProductImage(client, data.stall.id, imageFile) : form.image_url || null
-      if (imageFile) { setField('image_url', imageUrl ?? ''); setImageFile(null) }
-      if (!wasEditing) productRequestId.current ??= crypto.randomUUID()
-      await saveProductWithRecipe(client, { image_url: imageUrl, stall_id: data.stall.id, category_id: values.category_id || null, sell_category: form.product_type === 'sellable' ? posCategory : null, name: values.name, menu_group: menuGroup || null, serving_type: menuGroup ? form.serving_type || null : null, serving_size: menuGroup ? servingSize || null : null, unit: values.base_unit, sale_price: numbers[0], cost_price: computedCost, purchase_unit_name: stockItem ? form.purchase_unit_name.trim() : null, purchase_quantity: purchaseQuantity, low_stock_threshold: form.tracks_powder_packs ? numbers[2] * purchaseQuantity : numbers[2], pack_size: packSize, conversion_rate: conversionRate, tracks_powder_packs: form.tracks_powder_packs, count_at_closing: stockItem && form.count_at_closing, is_sellable: form.product_type === 'sellable', product_type: form.product_type, base_unit: form.base_unit }, recipe, editingId, productRequestId.current ?? undefined)
-      closeProductModal()
+      if (!stallId) throw new Error('Select a stall before saving a product.')
+      // Keep the request ID with the draft so an uncertain save can be retried safely.
+      const requestId = wasEditing ? undefined : draft.requestId ?? crypto.randomUUID()
+      if (requestId && !draft.requestId) updateDraft((current) => ({ ...current, requestId }))
+      const imageUrl = imageFile ? await uploadProductImage(client, stallId, imageFile) : form.image_url || null
+      if (imageFile) {
+        updateDraft((current) => ({ ...current, form: { ...current.form, image_url: imageUrl ?? '' }, imageFile: null }))
+      }
+      const product = {
+        image_url: imageUrl, stall_id: stallId, category_id: values.category_id || null,
+        sell_category: form.product_type === 'sellable' ? posCategory : null, name: values.name,
+        menu_group: menuGroup || null, serving_type: menuGroup ? form.serving_type || null : null,
+        serving_size: menuGroup ? servingSize || null : null, unit: values.base_unit,
+        sale_price: numbers[0], cost_price: computedCost, purchase_unit_name: stockItem ? form.purchase_unit_name.trim() : null,
+        purchase_quantity: purchaseQuantity, low_stock_threshold: form.tracks_powder_packs ? numbers[2] * purchaseQuantity : numbers[2],
+        pack_size: packSize, conversion_rate: conversionRate, tracks_powder_packs: form.tracks_powder_packs,
+        count_at_closing: stockItem && form.count_at_closing, is_sellable: form.product_type === 'sellable',
+        product_type: form.product_type, base_unit: form.base_unit,
+      }
+      await saveProductWithRecipe(client, product, recipe, editingId, requestId)
+      if (!wasEditing) updateProductDraft(stallId, () => undefined)
+      resetProductModal()
       setSuccessMessage(isStockable({ product_type: form.product_type })
         ? `Product successfully ${wasEditing ? 'updated' : 'created'}. It is available in Receive Stock.`
         : `Menu item successfully ${wasEditing ? 'updated' : 'created'}. Its ${posCategory} category will appear in POS Sell after sync.`)
@@ -991,10 +1089,42 @@ export function ProductsScreen({ client, data, onRefresh, onError, amountsVisibl
   const draftRecipes = recipeLines.map((line, index) => ({ ...line, id: String(index), stall_id: data.stall?.id ?? '', parent_product_id: editingId ?? '', quantity: Number(line.quantity) || 0, updated_at: '' }))
   const cogs = recipeCost(draftRecipes, data.products)
   const margin = Number(form.sale_price) - cogs
-  return <>{countProduct && <PowderCountDialog product={countProduct} stockOnHand={stock[countProduct.id] ?? 0} sealedPacks={sealedPacks[countProduct.id] ?? 0} onCancel={() => setCountProduct(null)} onSave={savePowderCount} />}{pendingDelete && <ConfirmationDialog busy={Boolean(deletingProductId || deletingCategoryId)} confirmLabel={`Delete ${pendingDelete.kind}`} description={pendingDelete.kind === 'product' ? `${pendingDelete.name} will be removed from the product catalog. Historical sales and inventory records will be preserved.` : `${pendingDelete.name} will be removed from the available flavor list.`} onCancel={() => setPendingDelete(undefined)} onConfirm={() => void confirmCatalogDelete()} title={`Delete ${pendingDelete.name}?`} />}{successMessage && <div className="fixed right-4 top-4 z-[70] w-[min(24rem,calc(100vw-2rem))] shadow-lg"><Notice tone="success">{successMessage}</Notice></div>}<Panel title="Product catalog" description="Manage menu items, raw ingredients, packaging, recipes, and reorder thresholds." action={<div className="flex flex-col gap-2 sm:flex-row"><Input aria-label="Search products" placeholder="Search name or SKU" value={search} onChange={(event) => setSearch(event.target.value)} /><Button className="shrink-0" onClick={openAddProduct}>Add product</Button></div>}>
+  return <>{countProduct && <PowderCountDialog product={countProduct} stockOnHand={stock[countProduct.id] ?? 0} sealedPacks={sealedPacks[countProduct.id] ?? 0} onCancel={() => setCountProduct(null)} onSave={savePowderCount} />}{pendingDelete && <ConfirmationDialog busy={Boolean(deletingProductId || deletingCategoryId)} confirmLabel={`Delete ${pendingDelete.kind}`} description={pendingDelete.kind === 'product' ? `${pendingDelete.name} will be removed from the product catalog. Historical sales and inventory records will be preserved.` : `${pendingDelete.name} will be removed from the available flavor list.`} onCancel={() => setPendingDelete(undefined)} onConfirm={() => void confirmCatalogDelete()} title={`Delete ${pendingDelete.name}?`} />}{successMessage && <div className="fixed right-4 top-4 z-[70] w-[min(24rem,calc(100vw-2rem))] shadow-lg"><Notice tone="success">{successMessage}</Notice></div>}<Panel title="Product catalog" description="Manage menu items, raw ingredients, packaging, recipes, and reorder thresholds." action={<div className="flex flex-col gap-2 sm:flex-row"><Input aria-label="Search products" placeholder="Search name or SKU" value={search} onChange={(event) => setSearch(event.target.value)} /><Button className="shrink-0" disabled={!stallId} onClick={openAddProduct}>Add product</Button></div>}>
     <div className="mb-4 flex flex-wrap gap-2" role="group" aria-label="Filter products by classification">{([['all', 'All'], ['sellable', 'Sellable Menu Items'], ['raw', 'Raw Ingredients'], ['packaging', 'Packaging']] as const).map(([value, label]) => <button key={value} type="button" aria-pressed={typeFilter === value} onClick={() => setTypeFilter(value)} className={`rounded-lg border px-3 py-2 text-sm font-semibold transition ${typeFilter === value ? 'border-violet-700 bg-violet-700 text-white' : 'border-[#eadcff] bg-white text-[#4b2a7a] hover:bg-[#f5ebff]'}`}>{label}</button>)}</div>
     {filtered.length === 0 ? <EmptyState title="No products found" description={search || typeFilter !== 'all' ? 'Try a different search or classification.' : 'Add your first product to begin building the catalog.'} /> : <Table><TableHead><th className="px-3 py-3">Product</th><th className="px-3 py-3">Classification</th><th className="px-3 py-3">Sale price / unit cost</th><th className="px-3 py-3">On hand</th><th className="px-3 py-3">Status</th><th className="px-3 py-3" /></TableHead><tbody>{filtered.map((product) => { const stockable = isStockable(product); const onHand = stock[product.id] ?? 0; const low = stockable && onHand <= product.low_stock_threshold; const productRecipes = data.recipes.filter((recipe) => recipe.parent_product_id === product.id); return <tr key={product.id} className="border-b border-slate-100"><TableCell><p className="font-medium">{product.name}</p><p className="text-xs text-slate-400">{product.sku} · {product.base_unit}</p>{product.menu_group && <p className="mt-1 text-sm text-slate-600">{optionDetails(product)}</p>}{product.product_type === 'sellable' && <p className="mt-0.5 text-xs font-medium text-[#5a1bb0]">POS category: {product.sell_category || data.categories.find((category) => category.id === product.category_id)?.name || 'Uncategorized'}</p>}</TableCell><TableCell><Badge tone={product.product_type}>{productTypeLabel(product.product_type)}</Badge></TableCell><TableCell>{stockable ? `Cost: ${unitMoney(unitCost(product))}/${product.base_unit}` : <><span>Sale: {money(product.sale_price)}</span>{productRecipes.length > 0 && <span className="block text-xs text-slate-500">Estimated recipe cost: {money(recipeCost(productRecipes, data.products))}</span>}</>}</TableCell><TableCell>{stockable ? product.tracks_powder_packs ? <><span className="block">{onHand.toLocaleString()} {product.base_unit} on hand</span><span className="block text-xs text-slate-500">{(sealedPacks[product.id] ?? 0)} sealed packs</span></> : `${onHand.toLocaleString()} ${product.base_unit}` : <span className="text-slate-500">— Made to order</span>}</TableCell><TableCell>{stockable ? <Badge tone={low ? 'warning' : 'success'}>{low ? 'Low stock' : 'Active'}</Badge> : <span className="text-slate-400">—</span>}</TableCell><TableCell><div className="flex gap-2"><Button variant="ghost" onClick={() => edit(product)}><EditIcon />Edit</Button>{product.tracks_powder_packs && <Button variant="secondary" onClick={() => setCountProduct(product)}>Count sealed packs</Button>}<Button disabled={deletingProductId === product.id} variant="danger" onClick={() => void deleteProduct(product)}><DeleteIcon />{deletingProductId === product.id ? 'Deleting…' : 'Delete'}</Button></div></TableCell></tr> })}</tbody></Table>}
-  </Panel>{productModalOpen && <div className="fixed inset-0 z-50 flex items-end bg-[#18002f]/55 p-0 backdrop-blur-[2px] sm:items-center sm:justify-center sm:p-6" onMouseDown={(event) => { if (event.target === event.currentTarget) closeProductModal() }}><section aria-labelledby="product-modal-title" aria-modal="true" className="product-modal-scrollbar max-h-[92vh] w-full overflow-y-auto rounded-t-3xl bg-[#fffdf8] shadow-2xl sm:max-w-3xl sm:rounded-3xl" role="dialog"><div className="sticky top-0 z-10 flex items-start justify-between gap-4 border-b border-[#eadcff] bg-[#fffdf8]/95 p-5 backdrop-blur"><div><p className="text-xs font-semibold uppercase tracking-[0.18em] text-[#5a1bb0]">Product catalog</p><h2 id="product-modal-title" className="mt-1 text-xl font-black text-[#220046]">{editingId ? 'Edit product' : 'Add product'}</h2><p className="mt-1 text-sm text-slate-500">Classify the item first; the form adapts to the inventory workflow.</p></div><button aria-label="Close product form" className="rounded-lg p-2 text-[#4b2a7a] transition hover:bg-[#f5ebff]" onClick={closeProductModal} type="button">×</button></div><form className="space-y-4 p-5" onSubmit={submit}><ProductFormFields categories={data.categories} sellCategories={sellCategories} menuGroups={menuGroups} form={form} setField={setField} /><fieldset disabled={saving} className="space-y-2"><Input label="Product picture (optional)" type="file" accept="image/jpeg,image/png,image/webp" hint="JPG, PNG or WebP, up to 5 MB. Shown in the POS after syncing." onChange={(event) => { selectImage(event.target.files?.[0]); event.target.value = '' }} />{(imagePreview || form.image_url) && <><img src={imagePreview || form.image_url} alt="Product picture preview" className="h-32 w-32 rounded-xl border border-slate-200 object-cover" /><Button type="button" variant="ghost" onClick={() => { setImageFile(null); setField('image_url', '') }}>Remove picture</Button></>}</fieldset>{form.product_type === 'sellable' && <fieldset className="rounded-2xl border border-[#eadcff] bg-white p-4"><div className="flex items-start justify-between gap-3"><div><legend className="font-bold text-[#220046]">Recipe</legend><p className="mt-1 text-xs text-slate-500">Ingredients are deducted automatically when this item is sold.</p></div><Button type="button" variant="secondary" onClick={() => setRecipeLines((current) => [...current, { ingredient_product_id: '', quantity: '1' }])}>Add ingredient</Button></div><div className="mt-4 space-y-3">{recipeLines.map((line, index) => <div className="grid gap-2 rounded-xl bg-[#fbf7ff] p-3 sm:grid-cols-[1fr_9rem_auto]" key={index}><Select aria-label={`Ingredient ${index + 1}`} value={line.ingredient_product_id} onChange={(event) => setRecipeLines((current) => current.map((item, itemIndex) => itemIndex === index ? { ...item, ingredient_product_id: event.target.value } : item))}><option value="">Choose ingredient</option>{ingredients.map((product) => <option key={product.id} value={product.id}>{product.name} ({product.base_unit})</option>)}</Select><Input aria-label={`Quantity ${index + 1}`} type="number" min="0.001" step="0.001" value={line.quantity} onChange={(event) => setRecipeLines((current) => current.map((item, itemIndex) => itemIndex === index ? { ...item, quantity: event.target.value } : item))} /><Button type="button" variant="ghost" onClick={() => setRecipeLines((current) => current.filter((_, itemIndex) => itemIndex !== index))}>Remove</Button></div>)}{recipeLines.length === 0 && <p className="text-sm text-slate-500">No ingredients added. Add at least one for automatic stock usage.</p>}</div><div className="mt-4 grid grid-cols-2 gap-3"><div className="rounded-xl bg-[#f4ecff] p-3"><p className="text-xs text-slate-500">Estimated recipe cost</p><p className="mt-1 font-black text-[#220046]">{money(cogs)}</p></div><div className={`rounded-xl p-3 ${margin >= 0 ? 'bg-emerald-50' : 'bg-red-50'}`}><p className="text-xs text-slate-500">Gross margin</p><p className={`mt-1 font-black ${margin >= 0 ? 'text-emerald-800' : 'text-red-800'}`}>{money(margin)} ({Number(form.sale_price) > 0 ? ((margin / Number(form.sale_price)) * 100).toFixed(1) : '0.0'}%)</p></div></div></fieldset>}{message && <Notice>{message}</Notice>}<div className="flex flex-wrap justify-end gap-2 border-t border-slate-100 pt-4"><Button type="button" variant="ghost" onClick={closeProductModal}>Cancel</Button><Button type="submit" disabled={saving || showSaveVerification}>{saving ? 'Saving…' : editingId ? 'Save changes' : 'Add product'}</Button></div></form>
+  </Panel>
+  {productModalOpen && <div className="fixed inset-0 z-50 flex items-end bg-[#18002f]/55 p-0 backdrop-blur-[2px] sm:items-center sm:justify-center sm:p-6"
+    onMouseDown={(event) => { if (event.target === event.currentTarget) closeProductModal() }}>
+    <section aria-labelledby="product-modal-title" aria-modal="true" className="product-modal-scrollbar max-h-[92vh] w-full overflow-y-auto rounded-t-3xl bg-[#fffdf8] shadow-2xl sm:max-w-3xl sm:rounded-3xl" role="dialog">
+      <div className="sticky top-0 z-10 flex items-start justify-between gap-4 border-b border-[#eadcff] bg-[#fffdf8]/95 p-5 backdrop-blur">
+        <div>
+          <p className="text-xs font-semibold uppercase tracking-[0.18em] text-[#5a1bb0]">Product catalog</p>
+          <h2 id="product-modal-title" className="mt-1 text-xl font-black text-[#220046]">{editingId ? 'Edit product' : 'Add product'}</h2>
+          <p className="mt-1 text-sm text-slate-600">{!editingId && productDraft
+            ? 'You can close this form and resume your draft in this workspace.'
+            : 'Choose a classification to see the fields for this product.'}</p>
+        </div>
+        <Button aria-label="Close product form" disabled={saving} onClick={closeProductModal} type="button" variant="ghost">×</Button>
+      </div>
+      <form className="space-y-4 p-5" onSubmit={submit}>
+        <fieldset disabled={saving} className="min-w-0 space-y-4">
+          <ProductFormFields amountsVisible={amountsVisible} categories={data.categories} sellCategories={sellCategories} menuGroups={menuGroups} form={form} setField={setField} />
+          <div className="space-y-2">
+            <Input label="Product picture (optional)" type="file" accept="image/jpeg,image/png,image/webp" hint="JPG, PNG or WebP, up to 5 MB. Shown in the POS after syncing." onChange={(event) => { selectImage(event.target.files?.[0]); event.target.value = '' }} />
+            {(imagePreview || form.image_url) && <>
+              <img src={imagePreview || form.image_url} alt="Product picture preview" className="h-32 w-32 rounded-xl border border-slate-200 object-cover" />
+              <Button type="button" variant="ghost" onClick={removeImage}>Remove picture</Button>
+            </>}
+          </div>
+          {form.product_type === 'sellable' && <fieldset className="rounded-2xl border border-[#eadcff] bg-white p-4"><div className="flex items-start justify-between gap-3"><div><legend className="font-bold text-[#220046]">Recipe</legend><p className="mt-1 text-xs text-slate-500">Ingredients are deducted automatically when this item is sold.</p></div><Button type="button" variant="secondary" onClick={() => setRecipeLines((current) => [...current, { ingredient_product_id: '', quantity: '1' }])}>Add ingredient</Button></div><div className="mt-4 space-y-3">{recipeLines.map((line, index) => <div className="grid gap-2 rounded-xl bg-[#fbf7ff] p-3 sm:grid-cols-[1fr_9rem_auto]" key={index}><Select aria-label={`Ingredient ${index + 1}`} value={line.ingredient_product_id} onChange={(event) => setRecipeLines((current) => current.map((item, itemIndex) => itemIndex === index ? { ...item, ingredient_product_id: event.target.value } : item))}><option value="">Choose ingredient</option>{ingredients.map((product) => <option key={product.id} value={product.id}>{product.name} ({product.base_unit})</option>)}</Select><Input aria-label={`Quantity ${index + 1}`} type="number" min="0.001" step="0.001" value={line.quantity} onChange={(event) => setRecipeLines((current) => current.map((item, itemIndex) => itemIndex === index ? { ...item, quantity: event.target.value } : item))} /><Button type="button" variant="ghost" onClick={() => setRecipeLines((current) => current.filter((_, itemIndex) => itemIndex !== index))}>Remove</Button></div>)}{recipeLines.length === 0 && <p className="text-sm text-slate-500">No ingredients added. Add at least one for automatic stock usage.</p>}</div><div className="mt-4 grid grid-cols-2 gap-3"><div className="rounded-xl bg-[#f4ecff] p-3"><p className="text-xs text-slate-500">Estimated recipe cost</p><p className="mt-1 font-black text-[#220046]">{money(cogs)}</p></div><div className={`rounded-xl p-3 ${margin >= 0 ? 'bg-emerald-50' : 'bg-red-50'}`}><p className="text-xs text-slate-500">Gross margin</p><p className={`mt-1 font-black ${margin >= 0 ? 'text-emerald-800' : 'text-red-800'}`}>{money(margin)} ({Number(form.sale_price) > 0 ? ((margin / Number(form.sale_price)) * 100).toFixed(1) : '0.0'}%)</p></div></div></fieldset>}
+        </fieldset>
+        {message && <Notice>{message}</Notice>}
+        <div className="flex flex-wrap items-center justify-end gap-2 border-t border-slate-100 pt-4">
+          {!editingId && productDraft && <Button className="mr-auto" type="button" variant="danger" disabled={saving} onClick={discardProductDraft}>Discard draft</Button>}
+          <Button type="button" variant="ghost" disabled={saving} onClick={closeProductModal}>{editingId ? 'Cancel' : 'Close'}</Button>
+          <Button type="submit" disabled={saving || showSaveVerification}>{saving ? 'Saving…' : editingId ? 'Save changes' : 'Add product'}</Button>
+        </div>
+      </form>
     {showSaveVerification && passkey && <div ref={saveVerification} className="border-t border-[#eadcff] bg-white p-5">
       <AdminPasskeyForm token={passkey.token} onCancel={() => setShowSaveVerification(false)} onVerified={(verifiedAt) => {
         passkey.onVerified(verifiedAt)
@@ -1291,12 +1421,12 @@ export function TransactionsScreen({ client, data, amountsVisible }: ScreenProps
 }
 export function ProductPerformanceScreen({ data, amountsVisible }: ScreenProps) {
   const money = (value: number) => formatFinancialAmount(value, amountsVisible)
-  const today = getBusinessDateKey()
+  const today = data.businessDays.find((day) => day.closed_at === null)?.business_date ?? getBusinessDateKey()
   const [from, setFrom] = useState(shiftDateKey(today, -29))
   const [to, setTo] = useState(today)
   const products = useMemo(
-    () => getProductPerformance(data.transactions, data.transactionItems, from, to),
-    [data.transactionItems, data.transactions, from, to],
+    () => getProductPerformance(data.transactions, data.transactionItems, from, to, data.products),
+    [data.products, data.transactionItems, data.transactions, from, to],
   )
   const unitsSold = products.reduce((sum, product) => sum + product.unitsSold, 0)
   const productRevenue = products.reduce((sum, product) => sum + product.revenue, 0)
@@ -1311,13 +1441,13 @@ export function ProductPerformanceScreen({ data, amountsVisible }: ScreenProps) 
       </Panel>
 
       <Panel title="Top products by revenue" description={`${from} to ${to}`}>
-        <HorizontalBarChart items={products.slice(0, 8).map((product) => ({ label: product.name, value: product.revenue, detail: `${product.unitsSold.toLocaleString()} units · ${product.orders} orders` }))} formatValue={(value) => money(value)} />
+        <HorizontalBarChart items={products.slice(0, 8).map((product) => ({ id: product.id, label: product.name, value: product.revenue, detail: `${product.unitsSold.toLocaleString()} units · ${product.orders} orders` }))} formatValue={(value) => money(value)} />
       </Panel>
 
       <Panel title="Product detail" description="Completed POS sales in the selected period.">
         {products.length === 0 ? <EmptyState title="No product sales" description="Try a wider date range or wait for completed sales to sync." /> : <>
-          <div className="space-y-3 md:hidden">{products.map((product, index) => <article className="rounded-2xl border border-[#eadcff] bg-[#fffdf8] p-4" key={product.name}><div className="flex items-start justify-between gap-3"><div><p className="text-xs font-bold text-[#8b6ca8]">#{index + 1}</p><h3 className="mt-1 font-bold text-[#220046]">{product.name}</h3></div><p className="font-black text-[#5a1bb0]">{money(product.revenue)}</p></div><div className="mt-3 grid grid-cols-2 gap-2 text-xs text-slate-500"><span>{product.unitsSold.toLocaleString()} units sold</span><span className="text-right">{product.orders} orders</span></div></article>)}</div>
-          <div className="hidden md:block"><Table><TableHead><th className="px-3 py-3">Rank</th><th className="px-3 py-3">Product</th><th className="px-3 py-3 text-right">Units sold</th><th className="px-3 py-3 text-right">Orders</th><th className="px-3 py-3 text-right">Revenue</th></TableHead><tbody>{products.map((product, index) => <tr className="border-b border-slate-100" key={product.name}><TableCell>#{index + 1}</TableCell><TableCell className="font-semibold">{product.name}</TableCell><TableCell className="text-right">{product.unitsSold.toLocaleString()}</TableCell><TableCell className="text-right">{product.orders}</TableCell><TableCell className="text-right font-bold text-[#5a1bb0]">{money(product.revenue)}</TableCell></tr>)}</tbody></Table></div>
+          <div className="space-y-3 md:hidden">{products.map((product, index) => <article className="rounded-2xl border border-[#eadcff] bg-[#fffdf8] p-4" key={product.id}><div className="flex items-start justify-between gap-3"><div><p className="text-xs font-bold text-[#8b6ca8]">#{index + 1}</p><h3 className="mt-1 font-bold text-[#220046]">{product.name}</h3></div><p className="font-black text-[#5a1bb0]">{money(product.revenue)}</p></div><div className="mt-3 grid grid-cols-2 gap-2 text-xs text-slate-500"><span>{product.unitsSold.toLocaleString()} units sold</span><span className="text-right">{product.orders} orders</span></div></article>)}</div>
+          <div className="hidden md:block"><Table><TableHead><th className="px-3 py-3">Rank</th><th className="px-3 py-3">Product</th><th className="px-3 py-3 text-right">Units sold</th><th className="px-3 py-3 text-right">Orders</th><th className="px-3 py-3 text-right">Revenue</th></TableHead><tbody>{products.map((product, index) => <tr className="border-b border-slate-100" key={product.id}><TableCell>#{index + 1}</TableCell><TableCell className="font-semibold">{product.name}</TableCell><TableCell className="text-right">{product.unitsSold.toLocaleString()}</TableCell><TableCell className="text-right">{product.orders}</TableCell><TableCell className="text-right font-bold text-[#5a1bb0]">{money(product.revenue)}</TableCell></tr>)}</tbody></Table></div>
         </>}
       </Panel>
     </div>
@@ -1326,13 +1456,17 @@ export function ProductPerformanceScreen({ data, amountsVisible }: ScreenProps) 
 
 export function ReportsScreen({ data, amountsVisible }: ScreenProps) {
   const money = (value: number) => formatFinancialAmount(value, amountsVisible)
-  const today = getBusinessDateKey()
-  const [from, setFrom] = useState(shiftDateKey(today, -6))
-  const [to, setTo] = useState(today)
-  const overheadItems = useMemo(
-    () => (data.stall?.overhead_config?.length ? data.stall.overhead_config : DEFAULT_OVERHEAD_ITEMS),
-    [data.stall?.overhead_config],
-  )
+  const today = data.businessDays.find((day) => day.closed_at === null)?.business_date ?? getBusinessDateKey()
+  const [period, setPeriod] = useState<SalesReportPeriod>('custom')
+  const [customFrom, setCustomFrom] = useState(() => shiftDateKey(today, -6))
+  const [customTo, setCustomTo] = useState(today)
+  const [periodDates, setPeriodDates] = useState({ day: today, month: today.slice(0, 7), year: today.slice(0, 4) })
+  const range = getSalesReportRange(period === 'custom'
+    ? { period, from: customFrom, to: customTo }
+    : { period, value: periodDates[period] })
+  const { from, to } = range ?? { from: '', to: '' }
+  const trendGranularity = period === 'year' ? 'month' : 'day'
+  const overheadItems = getOverheadForStall(data.stall)
   const report = useMemo(() => {
     const transactions = data.transactions.filter((transaction) => {
       const date = transactionBusinessDate(transaction)
@@ -1362,72 +1496,87 @@ export function ReportsScreen({ data, amountsVisible }: ScreenProps) {
     [data, from, to, overheadItems],
   )
   const revenueTrend = useMemo(
-    () => getRevenueTrend(data.transactions, from, to),
-    [data.transactions, from, to],
+    () => getRevenueTrend(data.transactions, from, to, trendGranularity),
+    [data.transactions, from, to, trendGranularity],
   )
-  const totals = useMemo(() => profitDays.reduce(
-    (acc, day) => ({
-      revenue: acc.revenue + day.revenue,
-      cogs: acc.cogs + day.cogs,
-      wasteCost: acc.wasteCost + day.wasteCost,
-      overhead: acc.overhead + day.fixedOverhead,
-      deductions: acc.deductions + day.revenueDeduction,
-      profitDeductions: acc.profitDeductions + day.profitDeduction,
-      netProfit: acc.netProfit + day.netProfit,
-    }),
-    { revenue: 0, cogs: 0, wasteCost: 0, overhead: 0, deductions: 0, profitDeductions: 0, netProfit: 0 },
-  ), [profitDays])
+  const incomeBreakdown = useMemo(() => getNetIncomeBreakdown(profitDays, overheadItems), [profitDays, overheadItems])
+  const { totals } = incomeBreakdown
   const averageSale = report.completed.length > 0 ? totals.revenue / report.completed.length : 0
-  const reportedDays = profitDays.length
+  const incomeLossVisible = amountsVisible && totals.netIncome < 0
 
   function exportReport() {
     downloadCsv(`sales-report-${from}-to-${to}.csv`, report.transactions.map((transaction) => ({
       receipt: transaction.receipt_number,
+      business_date: transactionBusinessDate(transaction),
       occurred_at: transaction.occurred_at,
       status: transaction.status,
       subtotal: transaction.subtotal,
       total: transaction.total_amount,
+      recognized_revenue: transaction.status === 'completed' ? transaction.total_amount : 0,
       cash_received: transaction.cash_received,
       change: transaction.change_amount,
     })))
   }
 
+  const dateInput = {
+    day: { label: 'Date', type: 'date', placeholder: 'YYYY-MM-DD' },
+    month: { label: 'Month', type: 'month', placeholder: 'YYYY-MM' },
+    year: { label: 'Year', type: 'number', min: 1, max: 9999, step: 1, placeholder: 'YYYY' },
+  }
+  const periodControls = (
+    <div className="grid min-w-0 gap-2 min-[375px]:grid-cols-2 sm:flex sm:flex-wrap sm:items-end sm:justify-end">
+      <div className={period === 'custom' ? 'min-[375px]:col-span-2' : 'min-w-0'}>
+        <Select className="min-h-11" label="Period" aria-label="Period" value={period}
+          onChange={(event) => setPeriod(event.target.value as SalesReportPeriod)}>
+          <option value="day">Day</option>
+          <option value="month">Month</option>
+          <option value="year">Year</option>
+          <option value="custom">Custom range</option>
+        </Select>
+      </div>
+      {period === 'custom' ? <>
+        <Input className="min-h-11 min-w-0" label="From" type="date" value={customFrom}
+          onChange={(event) => setCustomFrom(event.target.value)} />
+        <Input className="min-h-11 min-w-0" label="To" type="date" value={customTo}
+          onChange={(event) => setCustomTo(event.target.value)} />
+      </> : (
+        <Input {...dateInput[period]} className="min-h-11 min-w-0 sm:w-40" value={periodDates[period]}
+          onChange={(event) => setPeriodDates((dates) => ({ ...dates, [period]: event.target.value }))} />
+      )}
+      <Button className="min-h-11 min-[375px]:col-span-2" onClick={exportReport} disabled={report.transactions.length === 0}>
+        Download CSV
+      </Button>
+    </div>
+  )
+
+  if (!range) return (
+    <Panel title="Sales analytics" action={periodControls}>
+      <p className="text-sm text-slate-600" role="status">Enter a valid reporting period.</p>
+    </Panel>
+  )
+
   return (
     <div className="space-y-5">
       {!data.deductionsAvailable && <Notice tone="info">POS deductions are unavailable until the revenue-deductions database migration is applied. Profit may be incomplete.</Notice>}
-      <Panel title="Sales analytics" description="Revenue and profit monitoring for completed POS sales." action={<div className="grid w-full grid-cols-2 gap-2 sm:w-auto sm:grid-cols-[minmax(0,9rem)_minmax(0,9rem)_auto] sm:items-end"><Input label="From" type="date" value={from} onChange={(event) => setFrom(event.target.value)} /><Input label="To" type="date" value={to} onChange={(event) => setTo(event.target.value)} /><Button className="col-span-2 w-full sm:col-span-1 sm:w-auto" onClick={exportReport} disabled={report.transactions.length === 0}>Download CSV</Button></div>}>
+      <Panel title="Sales analytics" description="Revenue and profit monitoring for completed POS sales." action={periodControls}>
         <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
           <div className="rounded-2xl bg-[#f4ecff] p-4"><p className="text-xs font-semibold text-[#5a1bb0]">Revenue</p><p className="mt-2 text-xl font-black text-[#220046] sm:text-2xl">{money(totals.revenue)}</p><p className="mt-1 text-xs text-slate-500">{report.completed.length} completed sales</p></div>
-          <div className={`rounded-2xl p-4 ${totals.netProfit >= 0 ? 'bg-emerald-50' : 'bg-red-50'}`}><p className={`text-xs font-semibold ${totals.netProfit >= 0 ? 'text-emerald-700' : 'text-red-700'}`}>Net profit</p><p className={`mt-2 text-xl font-black sm:text-2xl ${totals.netProfit >= 0 ? 'text-emerald-900' : 'text-red-900'}`}>{money(totals.netProfit)}</p><p className="mt-1 text-xs text-slate-500">Revenue − COGS − waste − overhead − additional POS expenses</p></div>
+          <div className={`rounded-2xl p-4 ${incomeLossVisible ? 'bg-red-50 text-red-900' : 'bg-emerald-50 text-emerald-900'}`}><p className="text-xs font-semibold">Net income</p><p className="mt-2 text-xl font-black sm:text-2xl">{money(totals.netIncome)}</p></div>
           <div className="rounded-2xl bg-[#fff7e8] p-4"><p className="text-xs font-semibold text-amber-700">Average sale</p><p className="mt-2 text-xl font-black text-amber-950 sm:text-2xl">{money(averageSale)}</p><p className="mt-1 text-xs text-slate-500">Per completed order</p></div>
           <div className="rounded-2xl bg-slate-100 p-4"><p className="text-xs font-semibold text-slate-600">Voided sales</p><p className="mt-2 text-xl font-black text-slate-900 sm:text-2xl">{report.voided.length}</p><p className="mt-1 text-xs text-slate-500">In selected period</p></div>
         </div>
       </Panel>
 
-      {report.completed.length === 0 && (totals.overhead > 0 || totals.wasteCost > 0) && <div className="rounded-2xl border border-amber-200 bg-amber-50 p-4 text-amber-950" role="status">
-        <div className="flex items-start gap-3">
-          <svg aria-hidden="true" className="mt-0.5 h-5 w-5 shrink-0 text-amber-700" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="9" /><path d="M12 11v5m0-8h.01" /></svg>
-          <div><p className="font-bold">Why is net profit negative when revenue is ₱0?</p><p className="mt-1 text-sm leading-6">This period still contains <strong>{reportedDays} reported day{reportedDays === 1 ? '' : 's'}</strong>, with <strong>{money(totals.overhead)} fixed overhead</strong>{totals.wasteCost > 0 ? <> and <strong>{money(totals.wasteCost)} recorded waste</strong></> : null}. Use <strong>Reset sales &amp; operating history</strong> to clear completed operating days together with their sales reports.</p></div>
-        </div>
-      </div>}
+      <NetIncomeAnalytics breakdown={incomeBreakdown} amountsVisible={amountsVisible} />
 
-      <Panel title={`Revenue and orders by day · ${formatDateRangeLabel(from, to)}`} description="Completed sales in the selected period.">
-        <RevenueTrendChart points={revenueTrend.map((day) => ({ date: day.date, value: day.revenue, orders: day.orders }))} formatValue={(value) => money(value)} showRevenue={amountsVisible} />
+      <Panel title={`Revenue and orders by ${trendGranularity} · ${formatDateRangeLabel(from, to)}`} description="Completed sales in the selected period.">
+        <RevenueTrendChart points={revenueTrend.map((point) => ({ date: point.date, value: point.revenue, orders: point.orders }))}
+          formatValue={money} showRevenue={amountsVisible} granularity={trendGranularity} />
       </Panel>
 
-      <div className="grid gap-5 lg:grid-cols-[0.8fr_1.2fr]">
-        <Panel title="Cost summary" description="Amounts used in the profit estimate.">
-          <HorizontalBarChart items={[
-            { label: 'Cost of goods sold', value: totals.cogs },
-            { label: 'Fixed overhead', value: totals.overhead },
-            { label: 'Waste', value: totals.wasteCost },
-            { label: 'Additional POS expenses', value: totals.profitDeductions },
-          ]} formatValue={(value) => money(value)} />
-        </Panel>
-        <Panel title="Recent activity" description="Latest transactions in this date range.">
-          {report.transactions.length === 0 ? <EmptyState title="No transactions" description="Choose a different date range or wait for POS synchronization." /> : <div className="divide-y divide-slate-100">{report.transactions.slice(0, 8).map((transaction) => <div className="flex items-center justify-between gap-3 py-3 first:pt-0 last:pb-0" key={transaction.id}><div className="min-w-0"><p className="truncate text-sm font-semibold text-[#39235f]">{transaction.receipt_number}</p><p className="mt-0.5 text-xs text-slate-400">{dateTime.format(new Date(transaction.occurred_at))}</p></div><div className="text-right"><p className="text-sm font-bold">{money(transaction.total_amount)}</p><Badge tone={transaction.status === 'completed' ? 'success' : 'warning'}>{transaction.status}</Badge></div></div>)}</div>}
-        </Panel>
-      </div>
+      <Panel title="Recent activity" description="Latest transactions in this date range.">
+        {report.transactions.length === 0 ? <EmptyState title="No transactions" description="Choose a different date range or wait for POS synchronization." /> : <div className="divide-y divide-slate-100">{report.transactions.slice(0, 8).map((transaction) => <div className="flex items-center justify-between gap-3 py-3 first:pt-0 last:pb-0" key={transaction.id}><div className="min-w-0"><p className="truncate text-sm font-semibold text-[#39235f]">{transaction.receipt_number}</p><p className="mt-0.5 text-xs text-slate-400">{dateTime.format(new Date(transaction.occurred_at))}</p></div><div className="text-right"><p className="text-sm font-bold">{money(transaction.total_amount)}</p><Badge tone={transaction.status === 'completed' ? 'success' : 'warning'}>{transaction.status}</Badge></div></div>)}</div>}
+      </Panel>
 
       {profitDays.length > 0 && <Panel title="Daily breakdown" description="Revenue, costs, and net profit for each active day.">
         <div className="space-y-3 md:hidden">{profitDays.map((day) => <article className="rounded-2xl border border-[#eadcff] bg-[#fffdf8] p-4" key={day.businessDate}><div className="flex items-start justify-between gap-3"><div><p className="text-xs font-semibold text-slate-500">{day.businessDate}</p><p className="mt-1 text-lg font-black text-[#220046]">{money(day.revenue)}</p><p className="text-xs text-slate-400">{day.completedSales} sales</p></div><p className={`font-black ${day.netProfit >= 0 ? 'text-emerald-700' : 'text-red-700'}`}>{money(day.netProfit)}</p></div><div className="mt-3 grid grid-cols-2 gap-2 border-t border-slate-100 pt-3 text-xs text-slate-500"><span>COGS<br/><strong>{money(day.cogs)}</strong></span><span>Waste<br/><strong>{money(day.wasteCost)}</strong></span><span>Overhead<br/><strong>{money(day.fixedOverhead)}</strong></span><span>POS cash taken<br/><strong>{money(day.revenueDeduction)}</strong></span><span>Additional POS expense<br/><strong>{money(day.profitDeduction)}</strong></span></div></article>)}</div>
@@ -1439,8 +1588,8 @@ export function ReportsScreen({ data, amountsVisible }: ScreenProps) {
 
 export function DailyCloseScreen({ data, amountsVisible }: ScreenProps) {
   const money = (value: number) => formatFinancialAmount(value, amountsVisible)
-  const [date, setDate] = useState(getBusinessDateKey())
-  const overheadItems = data.stall?.overhead_config?.length ? data.stall.overhead_config : DEFAULT_OVERHEAD_ITEMS
+  const [date, setDate] = useState(() => data.businessDays.find((day) => day.closed_at === null)?.business_date ?? getBusinessDateKey())
+  const overheadItems = getOverheadForStall(data.stall)
   const [report] = getDailyProfitReport(data.products, data.inventory, data.transactions, data.transactionItems, date, date, overheadItems, data.businessDays.map((day) => day.business_date), data.stall?.financial_report_reset_at, data.revenueDeductions, data.dailyClosings, data.saleComponents)
   const emptyReport = { businessDate: date, revenue: 0, cogs: 0, wasteCost: 0, fixedOverhead: 0, revenueDeduction: 0, profitDeduction: 0, netProfit: 0, completedSales: 0, voidedSales: 0 }
   const day = report ?? emptyReport
@@ -1448,7 +1597,8 @@ export function DailyCloseScreen({ data, amountsVisible }: ScreenProps) {
   const reconciliation = getDailyReconciliation(date, data.products, data.recipes, data.inventory, data.transactions, data.transactionItems,
     serverDay)
   const saved = data.dailyClosings.find((closing) => closing.business_date === date)
-  const dayDeductions = data.revenueDeductions.filter((entry) => entry.business_date === date)
+  const dayDeductions = report?.deductionEntries ?? []
+  const itemizedDeductions = dayDeductions.reduce((total, entry) => total + Math.round(entry.amount * 100), 0) / 100
   return <div className="space-y-5">
     {!data.deductionsAvailable && <Notice tone="info">POS deductions are unavailable until the revenue-deductions database migration is applied. Profit may be incomplete.</Notice>}
     <Panel title="Daily Close & Profit" description="Review the day’s cash, costs, and physical stock counts from the POS." action={<Input label="Business date" type="date" value={date} onChange={(event) => setDate(event.target.value)} />}>
@@ -1461,10 +1611,14 @@ export function DailyCloseScreen({ data, amountsVisible }: ScreenProps) {
     </Panel>
     <Panel title="POS cash deductions" description="Cashier-recorded amounts taken from sales cash. These are separate from the fixed operating expenses above.">
       {dayDeductions.length === 0 ? <p className="text-sm text-slate-500">No itemized POS deductions for this day.</p> : <div className="divide-y divide-slate-100">{dayDeductions.map((entry) => <div className="flex justify-between gap-4 py-3" key={entry.id}><div><p className="font-semibold text-[#39235f]">{entry.reason}</p><p className="text-xs text-slate-500">{dateTime.format(new Date(entry.occurred_at))} · {entry.affects_profit ? 'Additional profit expense' : 'Cash only; already included in overhead or transfer'}</p></div><p className="font-bold">{money(entry.amount)}</p></div>)}</div>}
-      {dayDeductions.length === 0 && day.revenueDeduction > 0 && <p className="mt-2 text-xs text-amber-700">The total comes from a legacy daily closing without itemized records.</p>}
+      {day.revenueDeduction > itemizedDeductions && <p className="mt-2 text-xs text-amber-700">Unitemized deductions saved at closing {money(day.revenueDeduction - itemizedDeductions)}.</p>}
     </Panel>
     <div className="grid gap-5 lg:grid-cols-[0.65fr_1.35fr]">
-      <Panel title="Overhead breakdown" description="Itemized daily operating cost."><div className="divide-y divide-slate-100">{overheadItems.map((item) => <div className="flex items-center justify-between gap-3 py-3" key={item.key}><div><p className="text-sm font-semibold text-[#39235f]">{item.label}</p>{item.description && <p className="text-xs text-slate-400">{item.description}</p>}</div><p className="font-bold text-[#220046]">{money(item.dailyRate)}</p></div>)}</div></Panel>
+      <Panel title="Overhead breakdown">
+        {report?.overheadRecorded ? <dl className="flex justify-between gap-3 text-sm"><dt>Overhead saved at closing</dt><dd className="font-bold text-[#220046]">{money(day.fixedOverhead)}</dd></dl>
+          : report?.overheadConfigured && overheadItems.length > 0 ? <div className="divide-y divide-slate-100">{overheadItems.map((item) => <div className="flex items-center justify-between gap-3 py-3" key={item.key}><div><p className="text-sm font-semibold text-[#39235f]">{item.label}</p>{item.description && <p className="text-xs text-slate-400">{item.description}</p>}</div><p className="font-bold text-[#220046]">{money(item.dailyRate)}</p></div>)}</div>
+          : <p className="text-sm text-slate-500">No operating expenses for this date.</p>}
+      </Panel>
       <Panel title="Inventory reconciliation" description="Expected stock is the recorded balance before the closing count. Variance shows the adjustment saved by the POS.">
         {reconciliation.length === 0 ? (
           <EmptyState title="No inventory components" description="Add raw ingredients or packaging products to begin reconciliation." />

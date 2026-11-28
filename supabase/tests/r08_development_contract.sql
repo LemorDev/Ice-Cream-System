@@ -202,8 +202,9 @@ begin
   perform set_config('request.headers',jsonb_build_object(
     'x-session-token',token_a,'x-device-id',hardware_a)::text,true);
   result := public.get_pos_catalog_revision();
-  if (result->>'add_on_price_cents')::int is distinct from 500 then
-    raise exception 'Catalog did not advertise the approved add-on price';
+  if (result->>'add_on_price_cents')::int is distinct from 500
+    or (result->>'multiple_add_ons_supported')::boolean is distinct from true then
+    raise exception 'Catalog did not advertise multiple add-ons at the approved price';
   end if;
   if not exists (select 1 from jsonb_array_elements(result->'products') p
     where (p->>'id')::uuid=large_cup and p->>'menu_group'='Soft serve'
@@ -213,18 +214,20 @@ begin
   sale_payload := sale_payload || jsonb_build_object(
     'id',expired_sale_id,'receipt_number','R08-ADDON-'||expired_sale_id::text,
     'catalog_revision_id',result->>'revision_id',
-    'subtotal',125,'total_amount',125,'cash_received',150,'change_amount',25,
+    'subtotal',135,'total_amount',135,'cash_received',150,'change_amount',15,
     'items',jsonb_build_array(
       jsonb_build_object('id',gen_random_uuid(),'product_id',serve_a,
-        'product_name','Soft serve · 6 oz cup · Oreo','quantity',1,'unit_price',40,'line_total',40),
+        'product_name','Soft serve · 6 oz cup · Oreo + Add-on','quantity',1,'unit_price',45,'line_total',45),
       jsonb_build_object('id',gen_random_uuid(),'product_id',large_cup,
-        'product_name','Soft serve · 12 oz cup · Oreo + Add-on','quantity',1,'unit_price',85,'line_total',85)),
+        'product_name','Soft serve · 12 oz cup · Oreo + 2 Add-ons','quantity',1,'unit_price',90,'line_total',90)),
     'components',jsonb_build_array(jsonb_build_object('id',gen_random_uuid(),
       'product_id',raw_a,'quantity',30,'cost_total',15)));
   for rejected in select * from (values
     (jsonb_set(sale_payload,'{items,1,product_name}','"R08 serving A"'), 'SALE_CATALOG_PRICE_MISMATCH'),
-    (jsonb_set(jsonb_set(sale_payload,'{items,1,unit_price}','45'),'{items,1,line_total}','45')
-      || '{"subtotal":85,"total_amount":85,"change_amount":65}'::jsonb, 'SALE_CATALOG_PRICE_MISMATCH')
+    (jsonb_set(jsonb_set(sale_payload,'{items,1,unit_price}','91'),'{items,1,line_total}','91')
+      || '{"subtotal":136,"total_amount":136,"change_amount":14}'::jsonb, 'SALE_CATALOG_PRICE_MISMATCH'),
+    (jsonb_set(jsonb_set(sale_payload,'{items,1,unit_price}','95'),'{items,1,line_total}','95')
+      || '{"subtotal":140,"total_amount":140,"change_amount":10}'::jsonb, 'SALE_CATALOG_PRICE_MISMATCH')
   ) as invalid_add_on(payload, expected_message) loop
     begin
       perform public.push_pos_transaction_v2(rejected.payload);
@@ -235,7 +238,8 @@ begin
   end loop;
   result := public.push_pos_transaction_v2(sale_payload);
   if result->>'status'<>'accepted'
-    or (select total_amount from public.transactions where id=expired_sale_id)<>125
+    or (select total_amount from public.transactions where id=expired_sale_id)<>135
+    or (select cogs from public.transactions where id=expired_sale_id)<>15
     or (select count(*) from public.transaction_items where transaction_id=expired_sale_id)<>2
     or public.get_stock_on_hand(stall_a,raw_a)<>60 then
     raise exception 'Mixed add-on sale did not save the correct receipt or stock';

@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
@@ -31,9 +32,13 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.icecreampost.pos.data.local.entity.SyncStateEntity
+import kotlin.math.abs
 
-fun formatMoney(cents: Long, visible: Boolean = true): String =
-    if (visible) "₱${cents / 100}.${(cents % 100).toString().padStart(2, '0')}" else "₱••••"
+fun formatMoney(cents: Long, visible: Boolean = true): String {
+    if (!visible) return "₱••••"
+    val sign = if (cents < 0) "-" else ""
+    return "${sign}₱${abs(cents / 100)}.${abs(cents % 100).toString().padStart(2, '0')}"
+}
 
 @Composable
 fun AmountVisibilityButton(visible: Boolean, onToggle: () -> Unit) {
@@ -120,13 +125,20 @@ fun QuantityStepper(
             color = MaterialTheme.colorScheme.surfaceVariant,
         ) {
             Box(contentAlignment = Alignment.Center) {
-                Text("−", style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { contentDescription = "Decrease $quantityLabel" })
+                Text(
+                    "−",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = if (canDecrease) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.outline,
+                    modifier = Modifier.semantics { contentDescription = "Decrease $quantityLabel" },
+                )
             }
         }
         Text(
             quantity.toString(),
-            modifier = Modifier.width(36.dp),
+            modifier = Modifier.weight(1f, fill = false).widthIn(min = 32.dp),
             style = MaterialTheme.typography.titleMedium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
             textAlign = androidx.compose.ui.text.style.TextAlign.Center,
         )
         Surface(

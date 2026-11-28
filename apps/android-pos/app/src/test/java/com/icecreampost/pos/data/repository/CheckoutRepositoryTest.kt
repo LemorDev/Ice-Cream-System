@@ -18,7 +18,9 @@ import com.icecreampost.pos.data.local.entity.TransactionEntity
 import com.icecreampost.pos.data.local.entity.SyncStateEntity
 import com.icecreampost.pos.data.local.dao.SyncStateDao
 import com.icecreampost.pos.data.local.entity.TransactionItemEntity
+import com.icecreampost.pos.domain.model.ADD_ON_CATALOG_STATUS
 import com.icecreampost.pos.domain.model.CartLine
+import com.icecreampost.pos.domain.model.MULTIPLE_ADD_ON_CATALOG_STATUS
 import com.icecreampost.pos.sync.SyncTrigger
 import io.mockk.every
 import io.mockk.coEvery
@@ -123,6 +125,44 @@ class CheckoutRepositoryTest {
                     items.any { it.productName == "Vanilla + Add-on" && it.quantity == 1.0 && it.lineTotalCents == 2_500L }
             })
         }
+    }
+
+    @Test
+    fun `multiple add-ons keep the receipt and inventory quantities at the number of servings`() = runTest {
+        coEvery { productDao.findById(cartProduct.id) } returns cartProduct
+        coEvery { stateDao.find("catalog-revision:device-1") } returns SyncStateEntity(
+            key = "catalog-revision:device-1", value = "revision-1",
+            cursorUpdatedAt = "2099-01-01T00:00:00Z", status = MULTIPLE_ADD_ON_CATALOG_STATUS,
+        )
+
+        val line = CartLine(cartProduct, 2, addOnQuantity = 5)
+        val receipt = repository.checkout(listOf(line), 7_000, checkoutId)
+
+        assertEquals(6_500L, line.lineTotalCents)
+        assertEquals(line.lineTotalCents, receipt.subtotalCents)
+        assertEquals(500L, receipt.changeAmountCents)
+        coVerify(exactly = 1) { productDao.updateStock(cartProduct.id, 8.0, any()) }
+        coVerify(exactly = 1) {
+            transactionDao.upsertItems(match { items ->
+                items.size == 2 &&
+                    items.all { it.productId == cartProduct.id && it.quantity == 1.0 } &&
+                    items.any { it.productName == "Vanilla + 2 Add-ons" && it.lineTotalCents == 3_000L } &&
+                    items.any { it.productName == "Vanilla + 3 Add-ons" && it.lineTotalCents == 3_500L }
+            })
+        }
+    }
+
+    @Test
+    fun `multiple add-ons require a catalog that accepts the additional charge`() {
+        coEvery { stateDao.find("catalog-revision:device-1") } returns SyncStateEntity(
+            key = "catalog-revision:device-1", value = "revision-1",
+            cursorUpdatedAt = "2099-01-01T00:00:00Z", status = ADD_ON_CATALOG_STATUS,
+        )
+        val failure = assertThrows(IllegalStateException::class.java) {
+            runTest { repository.checkout(listOf(CartLine(cartProduct, 1, addOnQuantity = 2)), 3_000, checkoutId) }
+        }
+        assertEquals("Sync the sales catalog to sell multiple add-ons per item.", failure.message)
+        coVerify(exactly = 0) { transactionDao.upsert(any()) }
     }
 
     @Test

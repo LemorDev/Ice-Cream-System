@@ -19,13 +19,14 @@ import com.icecreampost.pos.data.repository.BusinessDayRepository
 import com.icecreampost.pos.data.repository.SaleReversalRepository
 import com.icecreampost.pos.data.local.entity.BusinessDayEntity
 import com.icecreampost.pos.domain.model.CartLine
-import com.icecreampost.pos.domain.model.ADD_ON_CATALOG_STATUS
 import com.icecreampost.pos.domain.model.CLOSING_COUNTS_CATALOG
 import com.icecreampost.pos.domain.model.ClosingStockCount
+import com.icecreampost.pos.domain.model.MULTIPLE_ADD_ON_CATALOG_STATUS
 import com.icecreampost.pos.domain.model.additionalMenuPortions
 import com.icecreampost.pos.domain.model.MenuAvailability
 import com.icecreampost.pos.domain.model.menuAvailability
 import com.icecreampost.pos.domain.model.receiptName
+import com.icecreampost.pos.domain.model.supportsAddOns
 import com.icecreampost.pos.ui.component.ServingFilter
 import com.icecreampost.pos.ui.component.menuServings
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -46,8 +47,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
-import java.time.LocalDate
-import java.time.ZoneId
 
 @HiltViewModel
 class PosViewModel @Inject constructor(
@@ -89,11 +88,6 @@ class PosViewModel @Inject constructor(
         .map { entries -> entries.groupBy { it.productId }.mapValues { (_, rows) -> rows.sumOf { it.sealedPacksDelta } } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
 
-    fun observeDailyStockUpdates(stallId: String, dayId: String?, date: LocalDate) =
-        inventoryLedgerDao.observeDailyStockUpdates(stallId, dayId,
-            date.atStartOfDay(ZoneId.of("Asia/Manila")).toInstant().toString(),
-            date.plusDays(1).atStartOfDay(ZoneId.of("Asia/Manila")).toInstant().toString())
-
     val recipes = productRepository.observeRecipes()
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
@@ -119,6 +113,9 @@ class PosViewModel @Inject constructor(
     val syncState: StateFlow<SyncStateEntity?> = syncRepository.observeSyncState()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
+    internal fun observeNetIncome(stallId: String, deviceId: String) =
+        syncRepository.observeNetIncome(stallId, deviceId)
+
     val inventorySyncState: StateFlow<SyncStateEntity?> = syncStateDao.observe("catalog-ledger")
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
@@ -138,16 +135,19 @@ class PosViewModel @Inject constructor(
     private data class CartSelection(val quantity: Int, val addOnQuantity: Int = 0)
     private val cart = MutableStateFlow<Map<String, CartSelection>>(emptyMap())
     @OptIn(ExperimentalCoroutinesApi::class)
-    val addOnsEnabled: StateFlow<Boolean> = session.flatMapLatest { current ->
-        val deviceId = current?.deviceId ?: return@flatMapLatest flowOf(false)
-        syncStateDao.observe("catalog-revision:$deviceId").map { it?.status == ADD_ON_CATALOG_STATUS }
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
+    private val catalogStatus = session.flatMapLatest { current ->
+        val deviceId = current?.deviceId ?: return@flatMapLatest flowOf(null)
+        syncStateDao.observe("catalog-revision:$deviceId").map { it?.status }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    val addOnsEnabled = catalogStatus.map { it.supportsAddOns }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+    val multipleAddOnsEnabled = catalogStatus.map { it == MULTIPLE_ADD_ON_CATALOG_STATUS }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
     private var checkoutId: UUID? = null
     private val _busy = MutableStateFlow(false)
     private val _syncBusy = MutableStateFlow(false)
     private val _error = MutableStateFlow<String?>(null)
     private val _receipt = MutableStateFlow<CheckoutReceipt?>(null)
-    private val _historicalReceipt = MutableStateFlow<HistoricalReceipt?>(null)
     private val _completedReceiptDetails = MutableStateFlow<HistoricalReceipt?>(null)
     private val _syncMessage = MutableStateFlow<String?>(null)
     private val _sessionReady = MutableStateFlow(false)
@@ -157,7 +157,6 @@ class PosViewModel @Inject constructor(
     val isSyncing = _syncBusy.asStateFlow()
     val error = _error.asStateFlow()
     val receipt = _receipt.asStateFlow()
-    val historicalReceipt = _historicalReceipt.asStateFlow()
     val completedReceiptDetails = _completedReceiptDetails.asStateFlow()
     val syncMessage = _syncMessage.asStateFlow()
     val sessionReady = _sessionReady.asStateFlow()
@@ -235,12 +234,12 @@ class PosViewModel @Inject constructor(
         selectedServing.value = value
     }
 
-    fun addToCart(product: ProductEntity) {
-        addToCart(product, withAddOn = false)
-    }
-
-    fun addToCart(product: ProductEntity, withAddOn: Boolean): Boolean {
-        if (_busy.value || (withAddOn && !addOnsEnabled.value)) return false
+    fun addToCart(product: ProductEntity, addOnQuantity: Int = 0, quantity: Int = 1): Boolean {
+        val status = catalogStatus.value
+        if (_busy.value || quantity < 1 || addOnQuantity < 0 ||
+            (addOnQuantity > 0 && !status.supportsAddOns) ||
+            (addOnQuantity > quantity && status != MULTIPLE_ADD_ON_CATALOG_STATUS)
+        ) return false
         val latest = products.value.firstOrNull {
             it.id == product.id && it.isSellable && it.productType == "sellable" && it.deletedAt == null
         }
@@ -249,18 +248,24 @@ class PosViewModel @Inject constructor(
             return false
         }
         val current = cart.value[latest.id]
-        if (additionalAvailable(latest) > 0) {
-            val next = CartSelection(
-                quantity = (current?.quantity ?: 0) + 1,
-                addOnQuantity = (current?.addOnQuantity ?: 0) + if (withAddOn) 1 else 0,
-            )
-            cart.value = cart.value + (latest.id to next)
-            _error.value = null
-            return true
+        val available = additionalAvailable(latest)
+        val inCart = current?.quantity ?: 0
+        if (quantity > available || quantity > Int.MAX_VALUE - inCart) {
+            _error.value = if (quantity > 1 || available > 0) {
+                "There isn't enough stock to add $quantity of ${latest.receiptName}."
+            } else if (hasRecipe(latest)) {
+                "Not enough ingredients for ${latest.receiptName}."
+            } else {
+                "${latest.receiptName} is sold out."
+            }
+            return false
         }
-        _error.value = if (hasRecipe(latest)) "Not enough ingredients for ${latest.receiptName}."
-            else "${latest.receiptName} is sold out."
-        return false
+        val addOnsInCart = current?.addOnQuantity ?: 0
+        if (addOnQuantity > Int.MAX_VALUE - addOnsInCart) return false
+        val next = CartSelection(inCart + quantity, addOnsInCart + addOnQuantity)
+        cart.value = cart.value + (latest.id to next)
+        _error.value = null
+        return true
     }
 
     fun hasRecipe(product: ProductEntity): Boolean = recipes.value.any { it.parentProductId == product.id }
@@ -269,17 +274,26 @@ class PosViewModel @Inject constructor(
         additionalMenuPortions(product, products.value, recipes.value, cart.value.mapValues { it.value.quantity })
 
     fun removeFromCart(productId: String) {
+        if (_busy.value) return
         val current = cart.value[productId] ?: return
         val remaining = current.quantity - 1
+        val addOnQuantity = if (catalogStatus.value == MULTIPLE_ADD_ON_CATALOG_STATUS) {
+            current.addOnQuantity
+        } else {
+            current.addOnQuantity.coerceAtMost(remaining)
+        }
         cart.value = if (remaining == 0) cart.value - productId
-        else cart.value + (productId to CartSelection(remaining, current.addOnQuantity.coerceAtMost(remaining)))
+        else cart.value + (productId to CartSelection(remaining, addOnQuantity))
         if (cart.value.isEmpty()) checkoutId = null
     }
 
     fun setAddOnQuantity(productId: String, quantity: Int) {
         val current = cart.value[productId] ?: return
-        if (_busy.value || quantity !in 0..current.quantity) return
-        if (!addOnsEnabled.value && quantity >= current.addOnQuantity) return
+        if (_busy.value || quantity < 0) return
+        val status = catalogStatus.value
+        if (quantity > current.addOnQuantity &&
+            (!status.supportsAddOns || (quantity > current.quantity && status != MULTIPLE_ADD_ON_CATALOG_STATUS))
+        ) return
         cart.value = cart.value + (productId to current.copy(addOnQuantity = quantity))
     }
 
@@ -418,7 +432,6 @@ class PosViewModel @Inject constructor(
             selectedCategory.value = null
             selectedServing.value = null
             dismissReceipt()
-            dismissHistoricalReceipt()
             if (_fingerprintEnabled.value && !_fingerprintSignInAvailable.value) clearFingerprintEnrollment()
             _posLocked.value = false
             unlockedCredentialRef.value = null
@@ -531,19 +544,12 @@ class PosViewModel @Inject constructor(
 
     fun dismissError() { _error.value = null }
     fun dismissReceipt() { _receipt.value = null; _completedReceiptDetails.value = null }
-    fun viewHistoricalReceipt(transactionId: String) {
-        _historicalReceipt.value = null
-        _error.value = null
-        viewModelScope.launch {
-            try {
-                _historicalReceipt.value = checkoutRepository.getHistoricalReceipt(transactionId)
-                    ?: error("Receipt is no longer available on this device.")
-            } catch (exception: Exception) {
-                _error.value = exception.message ?: "Could not load the receipt."
-            }
-        }
+
+    suspend fun loadHistoricalReceipt(transactionId: String): HistoricalReceipt? {
+        val stallId = session.value?.takeIf { it.isActivated }?.stallId ?: return null
+        return checkoutRepository.getHistoricalReceipt(transactionId)?.takeIf { it.transaction.stallId == stallId }
     }
-    fun dismissHistoricalReceipt() { _historicalReceipt.value = null }
+
     fun toggleAmountsVisible() { _amountsVisible.value = !_amountsVisible.value }
 
     fun syncToIms() {

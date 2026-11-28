@@ -12,6 +12,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.icecreampost.pos.data.repository.HistoricalReceipt
 import com.icecreampost.pos.ui.PosViewModel
 import com.icecreampost.pos.ui.component.*
+import kotlinx.coroutines.CancellationException
 
 @Composable
 fun ReceiptScreen(viewModel: PosViewModel, onDone: () -> Unit) {
@@ -48,8 +49,20 @@ fun ReceiptScreen(viewModel: PosViewModel, onDone: () -> Unit) {
 }
 
 @Composable
-fun HistoricalReceiptScreen(viewModel: PosViewModel, onBack: () -> Unit) {
-    val receipt by viewModel.historicalReceipt.collectAsStateWithLifecycle()
+fun HistoricalReceiptScreen(viewModel: PosViewModel, transactionId: String, onBack: () -> Unit) {
+    val receiptResult by produceState<Result<HistoricalReceipt>?>(null, transactionId) {
+        value = try {
+            val receipt = checkNotNull(viewModel.loadHistoricalReceipt(transactionId)) {
+                "Receipt is no longer available on this device."
+            }
+            Result.success(receipt)
+        } catch (exception: CancellationException) {
+            throw exception
+        } catch (exception: Exception) {
+            Result.failure(exception)
+        }
+    }
+    val receipt = receiptResult?.getOrNull()
     val reversals by viewModel.saleReversals.collectAsStateWithLifecycle()
     val day by viewModel.businessDay.collectAsStateWithLifecycle()
     val busy by viewModel.isBusy.collectAsStateWithLifecycle()
@@ -93,7 +106,6 @@ fun HistoricalReceiptScreen(viewModel: PosViewModel, onBack: () -> Unit) {
             dismissButton = { OutlinedButton(onClick = { showReversal = false }, enabled = !busy) { Text("Cancel") } },
         )
     }
-    BackHandler(onBack = onBack)
     LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         item { ScreenHeader("Receipt", onBack = onBack, trailing = { AmountVisibilityButton(visible, viewModel::toggleAmountsVisible) }) }
         receipt?.let { saved ->
@@ -105,13 +117,17 @@ fun HistoricalReceiptScreen(viewModel: PosViewModel, onBack: () -> Unit) {
                 activeReversal.syncError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             }
             if (saved.transaction.status == "completed" && activeReversal == null) item {
-                Button(onClick = { showReversal = true }, enabled = day?.closedAt == null && day != null && !busy,
+                Button(onClick = {
+                    viewModel.dismissError()
+                    showReversal = true
+                }, enabled = day?.closedAt == null && day != null && !busy,
                     modifier = Modifier.fillMaxWidth()) { Text("Refund or void this receipt") }
                 if (day?.closedAt != null || day == null) Text("Open the current operating day before returning cash or voiding a receipt.")
             }
         } ?: item {
-            if (error != null) Text(error!!, color = MaterialTheme.colorScheme.error)
-            else CircularProgressIndicator()
+            val loadError = receiptResult?.exceptionOrNull()
+            if (loadError == null) CircularProgressIndicator()
+            else Text(loadError.message ?: "Could not load the receipt.", color = MaterialTheme.colorScheme.error)
         }
     }
 }

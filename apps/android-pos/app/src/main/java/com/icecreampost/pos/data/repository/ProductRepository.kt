@@ -16,6 +16,7 @@ import com.icecreampost.pos.data.remote.dto.CatalogPageRequest
 import com.icecreampost.pos.domain.model.ADD_ON_CATALOG_STATUS
 import com.icecreampost.pos.domain.model.ADD_ON_PRICE_CENTS
 import com.icecreampost.pos.domain.model.CLOSING_COUNTS_CATALOG
+import com.icecreampost.pos.domain.model.MULTIPLE_ADD_ON_CATALOG_STATUS
 import java.time.Instant
 import java.math.BigDecimal
 import java.math.RoundingMode
@@ -163,7 +164,11 @@ class ProductRepository @Inject constructor(
             syncStateDao.upsert(SyncStateEntity(
                 key = "catalog-revision:${catalog.deviceId}", value = catalog.revisionId, cursorUpdatedAt = catalog.validUntil,
                 lastSyncAt = now,
-                status = if (catalog.addOnPriceCents == ADD_ON_PRICE_CENTS) ADD_ON_CATALOG_STATUS else "success",
+                status = when {
+                    catalog.addOnPriceCents != ADD_ON_PRICE_CENTS -> "success"
+                    catalog.multipleAddOnsSupported -> MULTIPLE_ADD_ON_CATALOG_STATUS
+                    else -> ADD_ON_CATALOG_STATUS
+                },
             ))
             syncStateDao.upsert(SyncStateEntity(
                 key = "catalog-ledger", value = "ledger", cursorUpdatedAt = nextLedgerCursor,

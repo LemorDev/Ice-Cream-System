@@ -126,6 +126,14 @@ fun HomeScreen(viewModel: PosViewModel, onCatalog: () -> Unit, onOperatingDay: (
             }
         }
         item { HomeAnalytics(transactions, session?.stallId, amountsVisible) }
+        val stallId = session?.stallId
+        val deviceId = session?.deviceId
+        if (stallId != null && deviceId != null) item(key = "net-income:$stallId:$deviceId") {
+            val report = remember(viewModel, stallId, deviceId) { viewModel.observeNetIncome(stallId, deviceId) }
+            val netIncome by report.collectAsStateWithLifecycle(initialValue = null)
+            val syncState by viewModel.syncState.collectAsStateWithLifecycle()
+            HomeNetIncome(netIncome, amountsVisible, syncState?.status == "running", viewModel::syncToIms)
+        }
         item { SyncStatusLine(viewModel, showOfflineReadiness = true) }
     }
 }

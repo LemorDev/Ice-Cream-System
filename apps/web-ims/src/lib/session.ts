@@ -1,4 +1,5 @@
 import { createSupabaseClient, getSupabaseUrl } from './supabase'
+import { passwordAttempts } from './password-attempts'
 import type { AppRole } from './types'
 
 const storageKey = 'ice-cream-ims-session-token'
@@ -23,6 +24,7 @@ type LoginRow = {
 }
 
 export async function signIn(identifier: string, password: string): Promise<AppSession> {
+  passwordAttempts.check()
   let data
   let error
   let status
@@ -57,9 +59,8 @@ export async function signIn(identifier: string, password: string): Promise<AppS
   }
 
   const row = data?.[0] as LoginRow | undefined
-  if (!row) {
-    throw new Error('Invalid Credentials Please Try Again. If you’ve tried several times, wait 15 minutes before trying again.')
-  }
+  if (!row) throw passwordAttempts.reject()
+  passwordAttempts.clear()
   const session = {
     token: row.session_token,
     userId: row.user_id,

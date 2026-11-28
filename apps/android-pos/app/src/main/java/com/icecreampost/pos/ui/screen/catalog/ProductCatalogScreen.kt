@@ -5,9 +5,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -20,55 +19,56 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.Checkbox
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
 import coil.compose.SubcomposeAsyncImage
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.draw.clip
-import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.icecreampost.pos.data.local.entity.ProductEntity
 import com.icecreampost.pos.domain.model.CartLine
 import com.icecreampost.pos.domain.model.ADD_ON_PRICE_CENTS
 import com.icecreampost.pos.domain.model.MenuAvailability
 import com.icecreampost.pos.domain.model.receiptName
-import com.icecreampost.pos.domain.model.servingLabel
 import com.icecreampost.pos.ui.PosViewModel
 import com.icecreampost.pos.ui.component.PosIcon
 import com.icecreampost.pos.ui.component.PosSymbol
@@ -79,7 +79,6 @@ import com.icecreampost.pos.ui.component.formatMoney
 import com.icecreampost.pos.ui.screen.checkout.toCentsOrNull
 import java.util.Locale
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ProductCatalogScreen(
     viewModel: PosViewModel,
@@ -89,21 +88,27 @@ fun ProductCatalogScreen(
     onToggleFocusMode: () -> Unit = {},
 ) {
     val products by viewModel.filteredProducts.collectAsStateWithLifecycle()
+    val catalog by viewModel.products.collectAsStateWithLifecycle()
     val categories by viewModel.categories.collectAsStateWithLifecycle()
     val query by viewModel.query.collectAsStateWithLifecycle()
     val selectedCategory by viewModel.category.collectAsStateWithLifecycle()
     val selectedServing by viewModel.serving.collectAsStateWithLifecycle()
     val cartLines by viewModel.cartLines.collectAsStateWithLifecycle()
     val addOnsEnabled by viewModel.addOnsEnabled.collectAsStateWithLifecycle()
+    val multipleAddOnsEnabled by viewModel.multipleAddOnsEnabled.collectAsStateWithLifecycle()
     val error by viewModel.error.collectAsStateWithLifecycle()
     val busy by viewModel.isBusy.collectAsStateWithLifecycle()
     val businessDay by viewModel.businessDay.collectAsStateWithLifecycle()
     val session by viewModel.session.collectAsStateWithLifecycle()
     val isOpen = businessDay != null && businessDay?.closedAt == null && businessDay?.stallId == session?.stallId
     val availability by viewModel.availability.collectAsStateWithLifecycle()
-    val visibleGroups = products.groupBy(::sellCardKey)
-    var optionGroupKey by rememberSaveable { mutableStateOf<String?>(null) }
-    val optionGroup = visibleGroups[optionGroupKey].orEmpty()
+    val focusManager = LocalFocusManager.current
+    val tiles = remember(catalog, products) { sellMenuTiles(catalog, products.map { it.id }.toSet()) }
+    val linesByProduct = remember(cartLines) { cartLines.associateBy { it.product.id } }
+    var optionTileKey by rememberSaveable { mutableStateOf<String?>(null) }
+    val optionTile = tiles.firstOrNull { it.key == optionTileKey }
+    var addOnProductId by rememberSaveable { mutableStateOf<String?>(null) }
+    val addOnLine = addOnProductId?.let { linesByProduct[it] }
     val cartQuantity = cartLines.sumOf { it.quantity }
     val cartTotal = cartLines.sumOf { it.lineTotalCents }
     var showOrderSheet by rememberSaveable { mutableStateOf(false) }
@@ -114,7 +119,7 @@ fun ProductCatalogScreen(
     val changeCents = cashCents?.minus(cartTotal)?.takeIf { it >= 0 }
 
     LaunchedEffect(Unit) { viewModel.syncToIms() }
-    BackHandler(enabled = focusMode && optionGroup.isEmpty() && !showOrderSheet && !showCheckoutConfirmation && !showClearConfirmation) {
+    BackHandler(enabled = focusMode && optionTile == null && addOnLine == null && !showOrderSheet && !showCheckoutConfirmation && !showClearConfirmation) {
         onToggleFocusMode()
     }
 
@@ -125,12 +130,18 @@ fun ProductCatalogScreen(
             if (cartLines.isNotEmpty()) {
                 Surface(color = MaterialTheme.colorScheme.surface, shadowElevation = 12.dp) {
                     Button(
-                        onClick = { showOrderSheet = true },
+                        onClick = {
+                            focusManager.clearFocus()
+                            showOrderSheet = true
+                        },
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp).height(56.dp),
                         shape = MaterialTheme.shapes.medium,
                     ) {
                         Text("Cart", modifier = Modifier.weight(1f))
-                        Text("$cartQuantity ${if (cartQuantity == 1) "item" else "items"}  ·  ${formatMoney(cartTotal)}")
+                        Text(
+                            "$cartQuantity ${if (cartQuantity == 1) "item" else "items"}  ·  ${formatMoney(cartTotal)}",
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        )
                         Spacer(Modifier.width(8.dp))
                         PosIcon(PosSymbol.ChevronUp)
                     }
@@ -197,34 +208,46 @@ fun ProductCatalogScreen(
             ) {
                 com.icecreampost.pos.ui.component.SyncStatusLine(viewModel, Modifier.weight(1f))
                 Text(
-                    "${visibleGroups.size} ${if (visibleGroups.size == 1) "product" else "products"}",
+                    "${tiles.size} ${if (tiles.size == 1) "product" else "products"}",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            error?.let { ErrorMessage(it, Modifier.padding(horizontal = 16.dp)) }
-            if (products.isEmpty()) {
+            if (optionTile == null && !showOrderSheet) {
+                error?.let { ErrorMessage(it, Modifier.padding(horizontal = 16.dp)) }
+            }
+            if (tiles.isEmpty()) {
                 EmptyCatalog(query = query, modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp))
             } else {
                 LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = 128.dp),
+                    columns = GridCells.Adaptive(minSize = 140.dp),
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 16.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    gridItems(visibleGroups.entries.toList(), key = { it.key }) { (groupKey, options) ->
-                        val product = options.first()
-                        val optionIds = options.map { it.id }.toSet()
-                        val quantityInCart = cartLines.filter { it.product.id in optionIds }.sumOf { it.quantity }
-                        val configure = product.menuGroup != null || addOnsEnabled
+                    gridItems(tiles, key = { it.key }) { tile ->
                         ProductTile(
-                            product = product,
-                            options = options,
-                            configure = configure,
-                            quantityInCart = quantityInCart,
-                            onAdd = { if (configure) optionGroupKey = groupKey else viewModel.addToCart(product) },
-                            onRemove = { viewModel.removeFromCart(product.id) },
+                            tile = tile,
+                            linesByProduct = linesByProduct,
+                            onAdd = { product ->
+                                focusManager.clearFocus()
+                                viewModel.addToCart(product)
+                            },
+                            onChoose = {
+                                focusManager.clearFocus()
+                                viewModel.dismissError()
+                                optionTileKey = tile.key
+                            },
+                            onRemove = { productId ->
+                                viewModel.removeFromCart(productId)
+                                viewModel.dismissError()
+                            },
+                            onAddOns = { productId ->
+                                focusManager.clearFocus()
+                                addOnProductId = productId
+                            },
+                            addOnsEnabled = addOnsEnabled,
                             availability = availability,
                             busy = busy || !isOpen,
                         )
@@ -234,51 +257,96 @@ fun ProductCatalogScreen(
         }
     }
 
-    if (optionGroup.isNotEmpty()) {
-        key(optionGroupKey) {
-            SellOptionsDialog(
-                options = optionGroup,
+    if (optionTile != null) {
+        key(optionTile.key) {
+            SellOptionsSheet(
+                tile = optionTile,
                 availability = availability,
                 addOnsEnabled = addOnsEnabled,
+                multipleAddOnsEnabled = multipleAddOnsEnabled,
                 enabled = isOpen && !busy,
                 error = error,
-                onDismiss = { optionGroupKey = null },
-                onAdd = { product, addOn ->
-                    if (viewModel.addToCart(product, addOn)) optionGroupKey = null
+                onDismiss = {
+                    viewModel.dismissError()
+                    optionTileKey = null
+                },
+                onSelectionChange = viewModel::dismissError,
+                onAdd = { product, addOnQuantity, quantity ->
+                    if (optionTileKey != null && viewModel.addToCart(product, addOnQuantity, quantity)) {
+                        optionTileKey = null
+                    }
                 },
             )
         }
     }
 
-    // Keep the order visible behind the confirmation. The sheet itself must
-    // remain dismissible so Android Back can close it after the dialog closes.
-    if (showOrderSheet && cartLines.isNotEmpty()) {
-        ModalBottomSheet(
-            onDismissRequest = {
-                if (!busy && !showCheckoutConfirmation && !showClearConfirmation) showOrderSheet = false
+    if (addOnLine != null) {
+        SellAddOnsDialog(
+            line = addOnLine,
+            maximum = addOnLimit(addOnLine.quantity, addOnsEnabled, multipleAddOnsEnabled),
+            enabled = isOpen && !busy,
+            onDismiss = { addOnProductId = null },
+            onSave = { quantity ->
+                viewModel.setAddOnQuantity(addOnLine.product.id, quantity)
+                addOnProductId = null
             },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            containerColor = MaterialTheme.colorScheme.background,
-            dragHandle = null,
+        )
+    }
+
+    if (showOrderSheet) {
+        // Keep the payment surface fixed while the cashier scrolls the order or enters cash.
+        Dialog(
+            onDismissRequest = {},
+            properties = DialogProperties(
+                dismissOnBackPress = false,
+                dismissOnClickOutside = false,
+                usePlatformDefaultWidth = false,
+                decorFitsSystemWindows = false,
+            ),
         ) {
-            OrderAndPaymentSheet(
-                lines = cartLines,
-                total = cartTotal,
-                cashInput = cashInput,
-                onCashInputChange = { cashInput = sanitizeCashInput(it) },
-                cashCents = cashCents,
-                changeCents = changeCents,
-                busy = busy,
-                error = error,
-                onDecrease = viewModel::removeFromCart,
-                onIncrease = viewModel::addToCart,
-                addOnsEnabled = addOnsEnabled,
-                onSetAddOnQuantity = viewModel::setAddOnQuantity,
-                canIncrease = { product, _ -> isOpen && !busy && (availability[product.id]?.additionalPortions ?: 0) > 0 },
-                onClear = { showClearConfirmation = true },
-                onComplete = { if (isOpen) showCheckoutConfirmation = true },
-                onBack = { if (!busy) showOrderSheet = false },
-            )
+            Box(
+                modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing),
+                contentAlignment = Alignment.BottomCenter,
+            ) {
+                Surface(
+                    modifier = Modifier.widthIn(max = 640.dp).fillMaxWidth().fillMaxHeight(0.94f),
+                    color = MaterialTheme.colorScheme.background,
+                    shape = MaterialTheme.shapes.extraLarge,
+                ) {
+                    OrderAndPaymentSheet(
+                        lines = cartLines,
+                        total = cartTotal,
+                        cashInput = cashInput,
+                        onCashInputChange = { cashInput = sanitizeCashInput(it) },
+                        cashCents = cashCents,
+                        changeCents = changeCents,
+                        busy = busy,
+                        error = error.takeUnless { showCheckoutConfirmation },
+                        onDecrease = viewModel::removeFromCart,
+                        onIncrease = { viewModel.addToCart(it) },
+                        addOnsEnabled = addOnsEnabled,
+                        multipleAddOnsEnabled = multipleAddOnsEnabled,
+                        onSetAddOnQuantity = viewModel::setAddOnQuantity,
+                        canIncrease = { product ->
+                            isOpen && !busy && (availability[product.id]?.additionalPortions ?: 0) > 0
+                        },
+                        canComplete = isOpen && !busy,
+                        onClear = { showClearConfirmation = true },
+                        onComplete = {
+                            if (isOpen) {
+                                viewModel.dismissError()
+                                showCheckoutConfirmation = true
+                            }
+                        },
+                        onBack = {
+                            if (!busy) {
+                                if (cartLines.isEmpty()) cashInput = ""
+                                showOrderSheet = false
+                            }
+                        },
+                    )
+                }
+            }
         }
     }
 
@@ -287,7 +355,10 @@ fun ProductCatalogScreen(
             onDismissRequest = { if (!busy) showCheckoutConfirmation = false },
             title = { Text("Complete this sale?") },
             text = {
-                Text("Total ${formatMoney(cartTotal)} · Cash ${formatMoney(cashCents ?: 0)} · Change ${formatMoney(changeCents ?: 0)}")
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Total ${formatMoney(cartTotal)} · Cash ${formatMoney(cashCents ?: 0)} · Change ${formatMoney(changeCents ?: 0)}")
+                    error?.let { ErrorMessage(it) }
+                }
             },
             dismissButton = {
                 TextButton(onClick = { showCheckoutConfirmation = false }, enabled = !busy) { Text("Go back") }
@@ -319,9 +390,9 @@ fun ProductCatalogScreen(
             confirmButton = {
                 Button(colors = androidx.compose.material3.ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error), onClick = {
                     viewModel.clearCart()
+                    viewModel.dismissError()
                     cashInput = ""
                     showClearConfirmation = false
-                    showOrderSheet = false
                 }) { Text("Clear order") }
             },
         )
@@ -330,20 +401,23 @@ fun ProductCatalogScreen(
 
 @Composable
 private fun ProductTile(
-    product: ProductEntity,
-    options: List<ProductEntity>,
-    configure: Boolean,
-    quantityInCart: Int,
-    onAdd: () -> Unit,
-    onRemove: () -> Unit,
+    tile: SellMenuTile,
+    linesByProduct: Map<String, CartLine>,
+    onAdd: (ProductEntity) -> Unit,
+    onChoose: () -> Unit,
+    onRemove: (String) -> Unit,
+    onAddOns: (String) -> Unit,
+    addOnsEnabled: Boolean,
     availability: Map<String, MenuAvailability>,
     busy: Boolean,
 ) {
-    val title = product.menuGroup ?: product.name
+    val options = tile.options
+    val product = options.firstOrNull()?.product ?: tile.cover
+    val title = tile.title
     val status = availability[product.id]
-    val canAdd = options.any { (availability[it.id]?.additionalPortions ?: 0) > 0 }
-    val minPrice = options.minOf { it.priceCents }
-    val maxPrice = options.maxOf { it.priceCents }
+    val stockChecked = options.any { availability[it.product.id] != null }
+    val canAdd = options.any { (availability[it.product.id]?.additionalPortions ?: 0) > 0 }
+    val directLine = linesByProduct[product.id].takeUnless { tile.needsPicker }
     Card(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -352,129 +426,88 @@ private fun ProductTile(
     ) {
         Column(modifier = Modifier.fillMaxWidth().padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             SubcomposeAsyncImage(
-                model = options.firstNotNullOfOrNull { it.imageUrl }, contentDescription = null, contentScale = ContentScale.Crop,
+                model = options.firstNotNullOfOrNull { it.product.imageUrl } ?: tile.cover.imageUrl,
+                contentDescription = null, contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxWidth().height(96.dp).clip(MaterialTheme.shapes.small),
                 loading = { ProductImagePlaceholder() }, error = { ProductImagePlaceholder() },
             )
             Text(title, style = MaterialTheme.typography.titleSmall, minLines = 2, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Text(if (minPrice == maxPrice) formatMoney(minPrice) else "From ${formatMoney(minPrice)}",
-                style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+            if (!tile.needsPicker && options.single().label != title) {
+                Text(options.single().label, style = MaterialTheme.typography.labelSmall)
+            }
+            if (options.isNotEmpty()) {
+                Text(optionPriceLabel(options),
+                    style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+            }
             Text(
-                if (options.size == 1) menuAvailabilityLabel(status, product.unitsInStock)
-                else if (canAdd) "${options.size} options" else if (status == null) "Checking stock…" else "Options unavailable",
+                when {
+                    options.isEmpty() -> "Flavor setup needed"
+                    options.size == 1 -> menuAvailabilityLabel(status, product.unitsInStock)
+                    canAdd -> "${options.size} options"
+                    !stockChecked -> "Checking stock…"
+                    else -> "Options unavailable"
+                },
                 style = MaterialTheme.typography.labelSmall,
                 color = when {
-                    status == null -> MaterialTheme.colorScheme.onSurfaceVariant
+                    options.isEmpty() -> MaterialTheme.colorScheme.error
+                    !stockChecked -> MaterialTheme.colorScheme.onSurfaceVariant
                     !canAdd -> MaterialTheme.colorScheme.error
                     else -> MaterialTheme.colorScheme.secondary
                 })
-            if (configure || quantityInCart == 0) {
+            if (directLine == null) {
+                val action = when {
+                    tile.requiresFlavor -> "Choose flavor"
+                    tile.needsPicker -> "Choose options"
+                    else -> "Add"
+                }
                 Button(
-                    onClick = onAdd,
+                    onClick = { if (tile.needsPicker) onChoose() else onAdd(product) },
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).semantics {
-                        contentDescription = if (configure) "Choose options for $title" else "Add $title"
+                        contentDescription = if (tile.needsPicker) "$action for $title" else "Add $title"
                     },
-                    enabled = !busy && if (configure) status != null else canAdd,
-                ) { Text(if (configure) "Choose" else "Add") }
+                    enabled = !busy && if (tile.needsPicker) stockChecked || options.isEmpty() else canAdd,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                ) { Text(action) }
             } else {
-                QuantityStepper(quantityInCart, onRemove, onAdd, modifier = Modifier.align(Alignment.CenterHorizontally),
-                    canIncrease = !busy && canAdd, canDecrease = !busy)
+                QuantityStepper(
+                    quantity = directLine.quantity,
+                    onDecrease = { onRemove(product.id) },
+                    onIncrease = { onAdd(product) },
+                    modifier = Modifier.align(Alignment.CenterHorizontally),
+                    canIncrease = !busy && canAdd,
+                    canDecrease = !busy,
+                    quantityLabel = "quantity of ${product.receiptName}",
+                )
+                if (addOnsEnabled || directLine.addOnQuantity > 0) {
+                    TextButton(
+                        onClick = { onAddOns(product.id) },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).semantics {
+                            contentDescription = "Add-ons for $title, ${directLine.addOnQuantity} selected"
+                        },
+                        enabled = !busy,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                    ) {
+                        Text(if (directLine.addOnQuantity == 0) "Add-ons" else "Add-ons (${directLine.addOnQuantity})")
+                    }
+                }
+            }
+            if (tile.needsPicker) {
+                options.forEach { option ->
+                    val line = linesByProduct[option.product.id] ?: return@forEach
+                    Text(option.label, style = MaterialTheme.typography.labelMedium)
+                    QuantityStepper(
+                        quantity = line.quantity,
+                        onDecrease = { onRemove(option.product.id) },
+                        onIncrease = { onAdd(option.product) },
+                        modifier = Modifier.align(Alignment.CenterHorizontally),
+                        canIncrease = !busy && (availability[option.product.id]?.additionalPortions ?: 0) > 0,
+                        canDecrease = !busy,
+                        quantityLabel = "quantity of $title, ${option.label}",
+                    )
+                }
             }
         }
     }
-}
-
-private fun sellCardKey(product: ProductEntity): String =
-    product.menuGroup?.let { "menu:${it.trim().lowercase(Locale.ROOT)}" } ?: "product:${product.id}"
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun SellOptionsDialog(
-    options: List<ProductEntity>,
-    availability: Map<String, MenuAvailability>,
-    addOnsEnabled: Boolean,
-    enabled: Boolean,
-    error: String?,
-    onDismiss: () -> Unit,
-    onAdd: (ProductEntity, Boolean) -> Unit,
-) {
-    fun serving(product: ProductEntity) = product.servingLabel ?: "Standard"
-    fun flavor(product: ProductEntity) = product.flavorName ?: "Original"
-
-    val sizes = options.map(::serving).distinct().sortedWith(
-        compareBy<String> { it.substringBefore(' ').toIntOrNull() ?: Int.MAX_VALUE }.thenBy { it }
-    )
-    var selectedSize by rememberSaveable { mutableStateOf<String?>(null) }
-    var selectedOptionId by rememberSaveable { mutableStateOf<String?>(null) }
-    var wantsAddOn by rememberSaveable { mutableStateOf(false) }
-    val size = sizes.singleOrNull() ?: selectedSize?.takeIf { it in sizes }
-    val flavors = options.filter { serving(it) == size }.sortedBy(::flavor)
-    val selected = flavors.singleOrNull() ?: flavors.firstOrNull { it.id == selectedOptionId }
-    val stock = selected?.let { availability[it.id] }
-    val withAddOn = addOnsEnabled && wantsAddOn
-    val price = selected?.let { it.priceCents + if (withAddOn) ADD_ON_PRICE_CENTS else 0 }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(options.first().menuGroup ?: options.first().name) },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (options.any { it.servingLabel != null }) {
-                    Text("Size", style = MaterialTheme.typography.titleSmall)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        sizes.forEach { label ->
-                            FilterChip(
-                                selected = label == size,
-                                onClick = { selectedSize = label; selectedOptionId = null },
-                                label = { Text(label) },
-                            )
-                        }
-                    }
-                }
-                if (flavors.isNotEmpty() && (flavors.size > 1 || flavors.any { it.flavorName != null })) {
-                    Text("Flavor", style = MaterialTheme.typography.titleSmall)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        flavors.forEach { option ->
-                            FilterChip(
-                                selected = option.id == selected?.id,
-                                onClick = { selectedOptionId = option.id },
-                                label = { Text("${flavor(option)} · ${formatMoney(option.priceCents)}") },
-                            )
-                        }
-                    }
-                }
-                if (addOnsEnabled && selected != null) {
-                    Row(
-                        Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(
-                            value = wantsAddOn, role = Role.Checkbox, onValueChange = { wantsAddOn = it },
-                        ),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Checkbox(checked = wantsAddOn, onCheckedChange = null)
-                        Text("Add-on · +${formatMoney(ADD_ON_PRICE_CENTS)}")
-                    }
-                }
-                selected?.let {
-                    Text(
-                        menuAvailabilityLabel(stock, it.unitsInStock),
-                        color = if (stock?.additionalPortions == 0) MaterialTheme.colorScheme.error
-                            else MaterialTheme.colorScheme.onSurfaceVariant,
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                }
-                error?.let { ErrorMessage(it) }
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = { selected?.let { onAdd(it, withAddOn) } },
-                enabled = enabled && (stock?.additionalPortions ?: 0) > 0,
-                modifier = Modifier.heightIn(min = 48.dp),
-            ) { Text(price?.let { "Add · ${formatMoney(it)}" } ?: "Add to cart") }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
-    )
 }
 
 internal fun menuAvailabilityLabel(availability: MenuAvailability?, ownStock: Double): String = when {
@@ -500,64 +533,112 @@ private fun OrderAndPaymentSheet(
     onDecrease: (String) -> Unit,
     onIncrease: (ProductEntity) -> Unit,
     addOnsEnabled: Boolean,
+    multipleAddOnsEnabled: Boolean,
     onSetAddOnQuantity: (String, Int) -> Unit,
-    canIncrease: (ProductEntity, Int) -> Boolean,
+    canIncrease: (ProductEntity) -> Boolean,
+    canComplete: Boolean,
     onClear: () -> Unit,
     onComplete: () -> Unit,
     onBack: () -> Unit,
 ) {
-    Column(
-        modifier = Modifier.fillMaxWidth().fillMaxHeight(0.94f).padding(horizontal = 16.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+    BoxWithConstraints(
+        modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 8.dp),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = onBack, enabled = !busy) { Text("Back") }
-            Text("Payment", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
-            TextButton(onClick = onClear, enabled = !busy) { Text("Clear", color = MaterialTheme.colorScheme.error) }
-        }
-        // Only cart lines scroll. Cash entry and checkout stay anchored below them.
-        LazyColumn(
-            modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(vertical = 4.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+        val compact = maxHeight < 540.dp || LocalDensity.current.fontScale >= 1.3f
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            items(lines, key = { it.product.id }) { line ->
-                Column {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Column(Modifier.weight(1f)) {
-                            Text(line.product.receiptName, style = MaterialTheme.typography.titleSmall)
-                            Text(formatMoney(line.lineTotalCents) + " · " + formatMoney(line.product.priceCents) + " each",
-                                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        QuantityStepper(line.quantity, { onDecrease(line.product.id) }, { onIncrease(line.product) },
-                            canIncrease = canIncrease(line.product, line.quantity), canDecrease = !busy)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = onBack, enabled = !busy) { Text("Back") }
+                Text(
+                    "Payment",
+                    modifier = Modifier.weight(1f).semantics { heading() },
+                    style = MaterialTheme.typography.titleLarge,
+                )
+                if (lines.isNotEmpty()) TextButton(onClick = onClear, enabled = !busy) { Text("Clear") }
+            }
+            if (lines.isEmpty()) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("Order is empty", style = MaterialTheme.typography.titleMedium)
+                        Text("Go back to add products to this order.", color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    if (addOnsEnabled || line.addOnQuantity > 0) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                "Add-on · ${formatMoney(ADD_ON_PRICE_CENTS)} each",
-                                modifier = Modifier.weight(1f),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            QuantityStepper(
-                                quantity = line.addOnQuantity,
-                                onDecrease = { onSetAddOnQuantity(line.product.id, line.addOnQuantity - 1) },
-                                onIncrease = { onSetAddOnQuantity(line.product.id, line.addOnQuantity + 1) },
-                                canDecrease = !busy && line.addOnQuantity > 0,
-                                canIncrease = !busy && addOnsEnabled && line.addOnQuantity < line.quantity,
-                                quantityLabel = "add-ons for ${line.product.name}",
-                            )
+                }
+            } else {
+                val cashEntry: @Composable () -> Unit = {
+                    CashEntry(total, cashInput, onCashInputChange, cashCents, changeCents, busy, error)
+                }
+                LazyColumn(
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    contentPadding = PaddingValues(vertical = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(lines, key = { it.product.id }) { line ->
+                        Column {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(line.product.receiptName, style = MaterialTheme.typography.titleSmall)
+                                    Text(formatMoney(line.lineTotalCents) + " · " + formatMoney(line.product.priceCents) + " each",
+                                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                QuantityStepper(line.quantity, { onDecrease(line.product.id) }, { onIncrease(line.product) },
+                                    canIncrease = canIncrease(line.product), canDecrease = !busy,
+                                    quantityLabel = "quantity of ${line.product.receiptName}")
+                            }
+                            if (addOnsEnabled || line.addOnQuantity > 0) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        "Add-on · ${formatMoney(ADD_ON_PRICE_CENTS)} each",
+                                        modifier = Modifier.weight(1f),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    QuantityStepper(
+                                        quantity = line.addOnQuantity,
+                                        onDecrease = { onSetAddOnQuantity(line.product.id, line.addOnQuantity - 1) },
+                                        onIncrease = { onSetAddOnQuantity(line.product.id, line.addOnQuantity + 1) },
+                                        canDecrease = !busy && line.addOnQuantity > 0,
+                                        canIncrease = canComplete && line.addOnQuantity <
+                                            addOnLimit(line.quantity, addOnsEnabled, multipleAddOnsEnabled),
+                                        quantityLabel = "add-ons for ${line.product.receiptName}",
+                                    )
+                                }
+                            }
+                            androidx.compose.material3.HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         }
                     }
-                    androidx.compose.material3.HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    if (compact) item { cashEntry() }
+                }
+                if (!compact) cashEntry()
+                Button(
+                    onClick = onComplete,
+                    enabled = canComplete && cashCents != null && cashCents >= total,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                    shape = MaterialTheme.shapes.medium,
+                ) {
+                    Text(if (busy) "Saving…" else "Review sale")
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun CashEntry(
+    total: Long,
+    cashInput: String,
+    onCashInputChange: (String) -> Unit,
+    cashCents: Long?,
+    changeCents: Long?,
+    busy: Boolean,
+    error: String?,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         androidx.compose.material3.HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text("Total " + formatMoney(total), style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
@@ -580,11 +661,7 @@ private fun OrderAndPaymentSheet(
             )
         }
         NumericCashKeypad(enabled = !busy, onKey = { onCashInputChange(updateCashInput(cashInput, it)) })
-        error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
-        Button(onClick = onComplete, enabled = !busy && cashCents != null && cashCents >= total && lines.isNotEmpty(),
-            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = MaterialTheme.shapes.medium) {
-            Text(if (busy) "Saving…" else "Review sale")
-        }
+        error?.let { ErrorMessage(it) }
     }
 }
 
@@ -634,8 +711,12 @@ internal fun updateCashInput(current: String, key: String): String = when (key) 
 private fun Long.toPesoInput(): String = String.format(Locale.US, "%.2f", this / 100.0)
 
 @Composable
-private fun ErrorMessage(message: String, modifier: Modifier = Modifier) {
-    Surface(modifier = modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.errorContainer, shape = MaterialTheme.shapes.small) {
+internal fun ErrorMessage(message: String, modifier: Modifier = Modifier) {
+    Surface(
+        modifier = modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
+        color = MaterialTheme.colorScheme.errorContainer,
+        shape = MaterialTheme.shapes.small,
+    ) {
         Text(message, modifier = Modifier.padding(12.dp), color = MaterialTheme.colorScheme.onErrorContainer)
     }
 }
@@ -661,7 +742,7 @@ private fun sanitizeCashInput(value: String): String =
     }
 
 @Composable
-private fun ProductImagePlaceholder() {
+internal fun ProductImagePlaceholder() {
     Surface(color = MaterialTheme.colorScheme.surfaceVariant, modifier = Modifier.fillMaxSize()) {
         Box(contentAlignment = Alignment.Center) {
             Text("🍦", style = MaterialTheme.typography.headlineMedium)

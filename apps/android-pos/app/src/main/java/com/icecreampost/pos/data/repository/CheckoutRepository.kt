@@ -16,8 +16,9 @@ import com.icecreampost.pos.data.local.entity.TransactionEntity
 import com.icecreampost.pos.data.local.entity.TransactionItemEntity
 import com.icecreampost.pos.domain.model.CartLine
 import com.icecreampost.pos.domain.model.receiptName
-import com.icecreampost.pos.domain.model.ADD_ON_CATALOG_STATUS
 import com.icecreampost.pos.domain.model.ADD_ON_PRICE_CENTS
+import com.icecreampost.pos.domain.model.MULTIPLE_ADD_ON_CATALOG_STATUS
+import com.icecreampost.pos.domain.model.supportsAddOns
 import com.icecreampost.pos.sync.SyncTrigger
 import kotlinx.coroutines.flow.Flow
 import java.time.Instant
@@ -82,15 +83,25 @@ class CheckoutRepository @Inject constructor(
         val receiptNumber = "LOCAL-${transactionId.uppercase()}"
         val now = Instant.now().toString()
         val items = lines.flatMap { line ->
-            listOf(false, true).mapNotNull { withAddOn ->
-                val quantity = if (withAddOn) line.addOnQuantity else line.quantity - line.addOnQuantity
+            // Spread the extras across the servings to keep both amounts and sold quantities on the receipt.
+            val addOnsPerServing = line.addOnQuantity.toLong() / line.quantity
+            val servingsWithExtra = line.addOnQuantity % line.quantity
+            listOf(
+                (line.quantity - servingsWithExtra) to addOnsPerServing,
+                servingsWithExtra to (addOnsPerServing + 1),
+            ).mapNotNull { (quantity, addOns) ->
                 if (quantity == 0) return@mapNotNull null
-                val unitPrice = line.product.priceCents + if (withAddOn) ADD_ON_PRICE_CENTS else 0L
+                val unitPrice = line.product.priceCents + ADD_ON_PRICE_CENTS * addOns
+                val name = line.product.receiptName
                 TransactionItemEntity(
                     id = UUID.randomUUID().toString(),
                     transactionId = transactionId,
                     productId = line.product.id,
-                    productName = if (withAddOn) "${line.product.receiptName} + Add-on" else line.product.receiptName,
+                    productName = when (addOns) {
+                        0L -> name
+                        1L -> "$name + Add-on"
+                        else -> "$name + $addOns Add-ons"
+                    },
                     quantity = quantity.toDouble(),
                     unitPriceCents = unitPrice,
                     lineTotalCents = unitPrice * quantity,
@@ -121,8 +132,11 @@ class CheckoutRepository @Inject constructor(
             check(revision != null && revision.cursorUpdatedAt?.let { parsePosTimestamp(it).isAfter(Instant.now()) } == true) {
                 "Sync the sales catalog before starting another sale."
             }
-            check(lines.none { it.addOnQuantity > 0 } || revision?.status == ADD_ON_CATALOG_STATUS) {
+            check(lines.none { it.addOnQuantity > 0 } || revision.status.supportsAddOns) {
                 "Sync the sales catalog to sell add-ons."
+            }
+            check(lines.none { it.addOnQuantity > it.quantity } || revision.status == MULTIPLE_ADD_ON_CATALOG_STATUS) {
+                "Sync the sales catalog to sell multiple add-ons per item."
             }
             val openDay = requireNotNull(businessDayDao.findOpen(resolvedStallId)) {
                 "Open the operating day before starting a sale."

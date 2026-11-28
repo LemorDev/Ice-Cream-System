@@ -13,6 +13,7 @@ import com.icecreampost.pos.data.local.entity.BusinessDayEntity
 import com.icecreampost.pos.data.local.entity.SyncStateEntity
 import com.icecreampost.pos.data.local.entity.TransactionEntity
 import com.icecreampost.pos.data.remote.SupabaseApi
+import com.icecreampost.pos.data.remote.dto.PosNetIncomeDto
 import com.icecreampost.pos.data.remote.dto.PushTransactionItemPayload
 import com.icecreampost.pos.data.remote.dto.PushSaleComponentPayload
 import com.icecreampost.pos.data.remote.dto.PushTransactionPayload
@@ -38,8 +39,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -93,6 +96,14 @@ class SyncRepository @Inject constructor(
         }
     }
 
+    internal fun observeNetIncome(stallId: String, deviceId: String): Flow<PosNetIncomeDto?> =
+        syncStateDao.observe(netIncomeKey(stallId, deviceId)).map { saved ->
+            saved?.let { runCatching { Json.decodeFromString<PosNetIncomeDto>(it.value) }.getOrNull() }
+                ?.takeIf { it.stallId == stallId && it.deviceId == deviceId }
+        }
+
+    private fun netIncomeKey(stallId: String, deviceId: String) = "net-income:$stallId:$deviceId"
+
     suspend fun hasPendingWork(): Boolean = hasPendingOperations() || dailyStoreClosingDao.getUnsynced().isNotEmpty()
 
     private suspend fun hasPendingOperations(): Boolean = businessDayDao.getUnsynced().isNotEmpty() ||
@@ -117,6 +128,7 @@ class SyncRepository @Inject constructor(
                 report = report.copy(permanentFailures = 1,
                     failureMessage = "The closing stock count is waiting for earlier records. Review the sync queue.")
             }
+            refreshNetIncome()
             val failures = report.permanentFailures
             setState(if (failures == 0) "success" else "error",
                 report.failureMessage?.let { "$failures queued record(s) need attention. $it" })
@@ -126,6 +138,25 @@ class SyncRepository @Inject constructor(
             throw error
         } finally {
             syncActive.value = false
+        }
+    }
+
+    private suspend fun refreshNetIncome() {
+        // An unavailable report must never turn a successful sale or closing upload into a sync failure.
+        try {
+            val snapshot = withTimeoutOrNull(5_000) { api.getNetIncome() } ?: return
+            syncStateDao.upsert(
+                SyncStateEntity(
+                    key = netIncomeKey(snapshot.stallId, snapshot.deviceId),
+                    value = Json.encodeToString(PosNetIncomeDto.serializer(), snapshot),
+                    lastSyncAt = parsePosTimestamp(snapshot.updatedAt).toString(),
+                    status = "success",
+                )
+            )
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            logger.info("Net income could not be refreshed.")
         }
     }
 

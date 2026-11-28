@@ -8,19 +8,23 @@ export type TrendPoint = {
 }
 
 const shortDate = new Intl.DateTimeFormat('en-PH', { month: 'short', day: 'numeric', timeZone: 'UTC' })
+const shortMonth = new Intl.DateTimeFormat('en-PH', { month: 'short', timeZone: 'UTC' })
 
-function displayDate(date: string) {
-  return shortDate.format(new Date(`${date}T00:00:00Z`))
-}
-
-export function RevenueTrendChart({ points, formatValue, showRevenue = true }: { points: TrendPoint[]; formatValue: (value: number) => string; showRevenue?: boolean }) {
+export function RevenueTrendChart({ points, formatValue, showRevenue = true, granularity = 'day' }: {
+  points: TrendPoint[]
+  formatValue: (value: number) => string
+  showRevenue?: boolean
+  granularity?: 'day' | 'month'
+}) {
   const [selectedDate, setSelectedDate] = useState<string | null>(null)
-  const highestValue = Math.max(...points.map((point) => point.value), 0)
+  const highestValue = points.reduce((highest, point) => Math.max(highest, point.value), 0)
   const selected = points.find((point) => point.date === selectedDate) ?? points.at(-1)
+  const dateFormat = granularity === 'month' ? shortMonth : shortDate
+  const displayDate = (date: string) => dateFormat.format(new Date(`${date}T00:00:00Z`))
   if (points.length === 0) return <p className="py-16 text-center text-sm text-slate-500">No dates in this period</p>
 
   return (
-    <div className="w-full" role="region" aria-label={`Daily revenue and completed orders chart. Highest revenue ${formatValue(highestValue)}.`}>
+    <div className="w-full" role="region" aria-label={`Revenue and completed orders by ${granularity}. Highest revenue ${formatValue(highestValue)}.`}>
       <div className="mb-3 flex flex-wrap items-center gap-x-5 gap-y-2 text-sm text-slate-600" aria-label="Chart legend">
         <span className="inline-flex items-center gap-2"><span className={`h-2.5 w-5 rounded-full ${showRevenue ? 'bg-violet-700' : 'bg-slate-300'}`} />{showRevenue ? 'Revenue · left axis' : 'Revenue hidden'}</span>
         <span className="inline-flex items-center gap-2"><span className="h-2.5 w-5 rounded-full bg-teal-600" />Completed orders · right axis</span>
@@ -52,8 +56,8 @@ export function RevenueTrendChart({ points, formatValue, showRevenue = true }: {
         </ResponsiveContainer>
       </div>
       <div className="mt-2 flex flex-wrap items-center gap-3 rounded-xl border border-[#eadcff] bg-[#fbf8ff] px-3 py-2 text-sm" aria-live="polite">
-        <label className="font-semibold text-[#39235f]" htmlFor="trend-day">Inspect day</label>
-        <select id="trend-day" className="rounded-lg border border-[#dfd4f3] bg-white px-2 py-1" value={selected?.date ?? ''} onChange={(event) => setSelectedDate(event.target.value)}>
+        <label className="font-semibold text-[#39235f]" htmlFor="trend-date">Inspect {granularity}</label>
+        <select id="trend-date" className="rounded-lg border border-[#dfd4f3] bg-white px-2 py-1" value={selected?.date ?? ''} onChange={(event) => setSelectedDate(event.target.value)}>
           {points.map((point) => <option key={point.date} value={point.date}>{displayDate(point.date)}</option>)}
         </select>
         <span className="text-slate-600">Revenue <strong className="text-[#5a1bb0]">{formatValue(selected?.value ?? 0)}</strong></span>
@@ -64,12 +68,12 @@ export function RevenueTrendChart({ points, formatValue, showRevenue = true }: {
   )
 }
 
-export function HorizontalBarChart({ items, formatValue }: { items: Array<{ label: string; value: number; detail?: string }>; formatValue: (value: number) => string }) {
+export function HorizontalBarChart({ items, formatValue }: { items: Array<{ id: string; label: string; value: number; detail?: string }>; formatValue: (value: number) => string }) {
   const maximum = Math.max(...items.map((item) => item.value), 1)
   if (items.length === 0) return <p className="py-10 text-center text-sm text-slate-400">No completed product sales in this period</p>
   return (
     <div className="space-y-4" role="list">
-      {items.map((item, index) => <div key={item.label} role="listitem">
+      {items.map((item, index) => <div key={item.id} role="listitem">
         <div className="mb-1.5 flex items-end justify-between gap-3 text-sm">
           <div className="min-w-0"><p className="truncate font-semibold text-[#39235f]"><span className="mr-2 text-xs text-slate-400">{index + 1}</span>{item.label}</p>{item.detail && <p className="mt-0.5 text-xs text-slate-400">{item.detail}</p>}</div>
           <span className="shrink-0 font-bold text-[#5a1bb0]">{formatValue(item.value)}</span>

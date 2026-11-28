@@ -17,6 +17,8 @@ import com.icecreampost.pos.data.local.entity.InventoryLedgerEntity
 import com.icecreampost.pos.data.local.entity.SaleReversalEntity
 import com.icecreampost.pos.data.local.entity.SyncStateEntity
 import com.icecreampost.pos.data.remote.SupabaseApi
+import com.icecreampost.pos.data.remote.dto.PosNetIncomeDayDto
+import com.icecreampost.pos.data.remote.dto.PosNetIncomeDto
 import com.icecreampost.pos.data.remote.dto.PushBusinessDayRequest
 import com.icecreampost.pos.data.remote.dto.PushBusinessDayResponse
 import com.icecreampost.pos.data.remote.dto.PushDailyClosingResponse
@@ -40,6 +42,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
@@ -99,6 +102,13 @@ class SyncRepositoryTest {
         occurredAt = transaction.occurredAt,
         updatedAt = transaction.updatedAt,
     )
+    private val netIncome = PosNetIncomeDto(
+        stallId = transaction.stallId,
+        deviceId = "pos-device",
+        updatedAt = "2026-08-21T08:00:00+08:00",
+        days = listOf(PosNetIncomeDayDto("2026-08-20", -125)),
+    )
+    private val netIncomeKey = "net-income:${netIncome.stallId}:${netIncome.deviceId}"
 
     @Before
     fun setUp() {
@@ -125,9 +135,29 @@ class SyncRepositoryTest {
         coEvery { syncStateDao.find(any()) } returns null
         coEvery { syncStateDao.upsert(any()) } just runs
         coEvery { productRepository.refreshFromCloud() } just runs
+        coEvery { api.getNetIncome() } returns netIncome
         repository = SyncRepository(transactionDao, businessDayDao, inventoryLedgerDao, dailyStoreClosingDao,
             revenueDeductionDao, reversalDao, syncStateDao, api, productRepository, logger,
             mockk<SessionRepository>(relaxed = true))
+    }
+
+    @Test
+    fun `analytics uses the last cached stall snapshot when the report endpoint fails`() = runTest {
+        val cachedReport = MutableStateFlow<SyncStateEntity?>(null)
+        every { syncStateDao.observe(netIncomeKey) } returns cachedReport
+        coEvery { syncStateDao.upsert(match { it.key == netIncomeKey }) } answers {
+            cachedReport.value = firstArg()
+        }
+        coEvery { transactionDao.getUnsynced() } returns emptyList()
+
+        assertEquals(0, repository.sync().permanentFailures)
+        assertEquals(netIncome, repository.observeNetIncome(netIncome.stallId, netIncome.deviceId).first())
+        assertEquals("2026-08-21T00:00:00Z", cachedReport.value?.lastSyncAt)
+
+        coEvery { api.getNetIncome() } throws IOException("Analytics temporarily unavailable")
+        assertEquals(0, repository.sync().permanentFailures)
+        assertEquals(netIncome, repository.observeNetIncome(netIncome.stallId, netIncome.deviceId).first())
+        coVerify(exactly = 1) { syncStateDao.upsert(match { it.key == netIncomeKey }) }
     }
 
     @Test

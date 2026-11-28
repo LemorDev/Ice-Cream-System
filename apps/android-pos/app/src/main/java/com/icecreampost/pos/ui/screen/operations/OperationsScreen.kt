@@ -38,7 +38,7 @@ import java.time.ZoneId
 import com.icecreampost.pos.ui.screen.checkout.toCentsOrNull
 
 @Composable
-fun OperationsScreen(viewModel: PosViewModel, onBack: () -> Unit, deductionsOnly: Boolean = false, startClosing: Boolean = false) {
+fun OperationsScreen(viewModel: PosViewModel, onBack: () -> Unit, deductionsOnly: Boolean = false) {
     val session by viewModel.session.collectAsStateWithLifecycle()
     val transactions by viewModel.transactions.collectAsStateWithLifecycle()
     val deductions by viewModel.revenueDeductions.collectAsStateWithLifecycle()
@@ -79,14 +79,7 @@ fun OperationsScreen(viewModel: PosViewModel, onBack: () -> Unit, deductionsOnly
     val countCatalog by viewModel.closingStockCatalog.collectAsStateWithLifecycle()
     val stockItems = products.filter { it.stallId == session?.stallId && it.requiresClosingCount }
     var closeDayId by rememberSaveable { mutableStateOf<String?>(null) }
-    var openClosingOnEntry by rememberSaveable { mutableStateOf(startClosing) }
     val canClose = isOpen && businessDay?.deviceId == session?.deviceId && session?.transferReady == false
-    androidx.compose.runtime.LaunchedEffect(canClose, businessDay?.id) {
-        if (openClosingOnEntry && canClose) {
-            closeDayId = businessDay?.id
-            openClosingOnEntry = false
-        }
-    }
 
     if (showOpeningSignIn && !isOpen && !alreadyOperatedToday) {
         val cancelOpening = {

@@ -134,7 +134,6 @@ internal fun ClosingDayDialog(
                             cash, { cash = it.filter { char -> char.isDigit() || char == '.' } },
                             modifier = Modifier.fillMaxWidth(),
                             label = { Text("Closing cash counted") },
-                            placeholder = { Text(formatMoney(expectedCash.coerceAtLeast(0), amountsVisible)) },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal, imeAction = ImeAction.Next),
                             isError = cashError,
                             supportingText = if (cashError) {{ Text("Enter a valid cash amount.") }} else null,

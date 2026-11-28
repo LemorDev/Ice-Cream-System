@@ -79,6 +79,8 @@ The current business has one active stall. The schema and Owner dashboard alread
 
 Both password login RPCs enforce a per-account limit of five failed attempts within 15 minutes, followed by a 15-minute cooldown. Account cooldowns, unknown accounts, and incorrect credentials return the same no-session result. Successful password sign-in clears the account's failures. An administrator can reset a managed user's password to clear the cooldown and revoke existing sessions.
 
+The IMS and POS display password attempts remaining on the current browser or handset. The server also enforces the account and network limits across clients.
+
 Apply `202611040001_harden_password_sign_in.sql` before deploying the matching clients. It also limits the two RPCs to 30 total attempts per minute from a single IPv4 address or IPv6 /64, including attempts against unknown accounts. Excess requests receive HTTP 429 with a `Retry-After` header. The network limit uses `CF-Connecting-IP` supplied by the hosted Supabase gateway. Direct SQL and local requests without that header still use the account limit.
 
 New and reset passwords for web and POS accounts require 15–128 Unicode characters. The server rejects common, repetitive, and account-derived choices using local checks. Staff set and reset Cashier passwords in the web dashboard's **Users & access** screen. The System Administrator bootstrap function applies the same policy. Existing passwords continue to verify with their stored bcrypt hashes.
@@ -98,7 +100,7 @@ $webOrigin = Read-Host 'Exact development dashboard origin'
 .\node_modules\.bin\supabase.cmd functions deploy admin-passkey --project-ref $devRef --use-api
 ```
 
-For each active System Administrator, a trusted database operator should issue a one-use enrollment code in the SQL Editor and deliver it privately. The administrator signs in to IMS, chooses **Use an enrollment code**, and follows the device prompt. Issue another code if they need to register a backup passkey. After each active administrator has verified a passkey on the intended origin, enable server enforcement. Management changes and management-only reads require verification in the last 15 minutes. Dashboard read access remains available after the management window expires.
+For each active System Administrator, a trusted database operator should issue a one-use enrollment code in the SQL Editor and deliver it privately. The administrator signs in to IMS, chooses **Use an enrollment code**, and follows the device prompt. Issue another code if they need to register a backup passkey. After each active administrator has verified a passkey on the intended origin, enable server enforcement. Management changes and management-only reads require verification in the last hour. Dashboard read access remains available after the management window expires.
 
 ```sql
 select id, display_name from public.app_users

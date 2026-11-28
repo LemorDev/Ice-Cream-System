@@ -3,6 +3,7 @@ package com.icecreampost.pos.ui
 import androidx.lifecycle.ViewModelStore
 import com.icecreampost.pos.data.local.dao.SyncStateDao
 import com.icecreampost.pos.data.local.dao.InventoryLedgerDao
+import com.icecreampost.pos.data.local.entity.AppSessionEntity
 import com.icecreampost.pos.data.repository.*
 import io.mockk.*
 import kotlinx.coroutines.CompletableDeferred
@@ -13,6 +14,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.collect
 import com.icecreampost.pos.data.local.entity.ProductEntity
 import com.icecreampost.pos.data.local.entity.ProductRecipeEntity
+import com.icecreampost.pos.data.local.entity.SyncStateEntity
+import com.icecreampost.pos.domain.model.MULTIPLE_ADD_ON_CATALOG_STATUS
 import com.icecreampost.pos.ui.component.ServingFilter
 import kotlinx.coroutines.test.*
 import org.junit.After
@@ -49,6 +52,10 @@ class PosViewModelPresentationTest {
         every { days.observeDeductions() } returns flowOf(emptyList())
         every { reversals.observeAll() } returns flowOf(emptyList())
         every { ledger.observeActive() } returns flowOf(emptyList())
+        createModel()
+    }
+
+    private fun createModel() {
         model = PosViewModel(mockk(relaxed = true), mockk<PowderPackRepository>(relaxed = true), ledger,
             products, checkout, sessions, sync, state, days, reversals, mockk(relaxed = true))
         store.put("pos", model)
@@ -94,6 +101,49 @@ class PosViewModelPresentationTest {
         runCurrent()
         assertNull(model.serving.value)
         assertEquals(2, model.filteredProducts.value.size)
+    }
+
+    @Test fun `configured quantity uses the selected size price and reserves all servings together`() = runTest {
+        val session = AppSessionEntity(
+            userId = "cashier", stallId = "stall", deviceId = "device", credentialRef = "credential",
+            displayName = "Cashier", role = "cashier", isActivated = true, transferReady = true,
+        )
+        every { sessions.observeSession() } returns flowOf(session)
+        coEvery { sessions.restoreStoredSession(allowExpiredForOfflineWork = true) } returns session
+        every { state.observe("catalog-revision:device") } returns flowOf(
+            SyncStateEntity("catalog-revision:device", "1", status = MULTIPLE_ADD_ON_CATALOG_STATUS),
+        )
+        createModel()
+        val small = ProductEntity(
+            id = "oreo-small", name = "Oreo 6 oz", category = "Cup", priceCents = 4000,
+            unitsInStock = 3.0, updatedAt = "2026-10-01", menuGroup = "Oreo",
+            servingType = "cup", servingSize = "6 oz", flavorName = "Vanilla",
+        )
+        val large = small.copy(id = "oreo-large", name = "Oreo 12 oz", servingSize = "12 oz", priceCents = 8000)
+        catalog.value = listOf(small, large)
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { model.cartLines.collect() }
+        runCurrent()
+
+        assertTrue(model.addToCart(large, addOnQuantity = 3, quantity = 2))
+        assertFalse(model.addToCart(large, quantity = 2))
+        runCurrent()
+        val line = model.cartLines.value.single()
+        assertEquals(large.id, line.product.id)
+        assertEquals(2, line.quantity)
+        assertEquals(3, line.addOnQuantity)
+        assertEquals(17500L, line.lineTotalCents)
+
+        assertTrue(model.addToCart(small))
+        runCurrent()
+        assertEquals(21500L, model.cartLines.value.sumOf { it.lineTotalCents })
+
+        model.removeFromCart(large.id)
+        model.setAddOnQuantity(large.id, 4)
+        runCurrent()
+        val updated = model.cartLines.value.first { it.product.id == large.id }
+        assertEquals(1, updated.quantity)
+        assertEquals(4, updated.addOnQuantity)
+        assertEquals(10000L, updated.lineTotalCents)
     }
 
     @Test fun `sync in progress allows a local checkout and does not surface network error as a sale error`() = runTest {

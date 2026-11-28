@@ -23,7 +23,7 @@ Use test data in development and real stall records in production. Each Pages pr
    git switch -c codex/pos-login-ui origin/develop
    ```
 
-2. Test locally with the development web app and DEV POS. For a production APK update, include the higher `versionCode` and new `versionName` in the reviewed change. For a database change, add a migration with a unique version prefix and run its fixtures on a disposable local database.
+2. Test locally with the development web app and DEV POS. The Android release command selects the version from the source and production feed. For a database change, add a migration with a unique version prefix and run its fixtures on a disposable local database.
 3. Stage the reviewed files, then inspect the staged diff, commit, and push. These commands use the login screen example from step 1.
 
    ```powershell
@@ -41,7 +41,7 @@ Use test data in development and real stall records in production. Each Pages pr
 1. Open a release PR with **base `main`** and **compare `develop`**. Review the complete release diff and wait for the three GitHub checks on the latest PR revision. Record which web, database, function, and APK updates this release needs.
 2. For a backend change, schedule a quiet window and verify the production backup and recovery procedure. Sync the cashier's pending queue and keep the currently installed clients compatible during the rollout. Apply the reviewed production migration and deploy required Edge Functions before the new web build or APK uses them. If the old and new clients need incompatible contracts, plan a compatible transition before proceeding.
 3. Merge the accepted PR into `main` using **Create a merge commit**. The production Pages project builds from `main` when automatic deployment is enabled. If deployment is manual, deploy the accepted `main` revision. Confirm the successful deployment shows the intended commit, `PRODUCTION DATABASE`, and the production Supabase endpoint.
-4. If Android changed, build and sign the production APK from the accepted `main` revision. Share the versioned signed APK privately and install it over the current production app between shifts. Follow the [Android POS update procedure](#release-an-update-to-the-android-pos).
+4. If Android changed, run the release command from the accepted `main` revision. Update the handset between shifts. Follow the [Android POS update procedure](#release-an-update-to-the-android-pos).
 5. Verify the affected production workflow. For POS updates, check the app version, cashier sign-in, catalog and opening stock, then confirm the next controlled real transaction syncs once and leaves the queue clear. Record the `main` commit, deployed web revision, any applied migration versions, and the signed APK version and hash.
 
 ### Release steps by change type
@@ -49,7 +49,7 @@ Use test data in development and real stall records in production. Each Pages pr
 | Change | How it reaches production |
 | --- | --- |
 | IMS or Owner dashboard UI | Promote through the PRs above. Cloudflare Pages builds `build:production` from `main`. |
-| Android login screen or other POS UI | Promote the source and version bump, then build, sign, and distribute the new APK. Install it as an update with the same application ID and production signing key. |
+| Android login screen or other POS UI | Promote the source, then run the Android release command. It selects the version, checks the build, and publishes the signed APK to the POS update feed. |
 | Database or RPC contract | Apply the reviewed migration to development first and test the complete workflow. During production release, verify the linked project and history with `migration list --linked`, inspect `db push --dry-run`, apply with `db push`, and confirm the remote history afterward. Restore the repository link to development when finished. [PowerShell migration commands](FIRST_RELEASE_DEPLOYMENT_PLAN.md#migration-commands-repository-root-powershell) |
 | Supabase Edge Function | Deploy the reviewed function to development first, test it, then deploy it to the explicit production project reference during release. Verify the function is active and that administrator passkey origin or POS device proof behaves as expected. [Function deployment and enrollment](../supabase/README.md#deploy-the-sale-catalog-and-administrator-passkey-changes) |
 
@@ -114,9 +114,29 @@ C:\Desktop Apps and Files\Ice cream system\apps\android-pos\app\build\outputs\ap
 
 Android POS changes, including login screen changes, ship in a new APK. Test the update in **DEV POS** first. Use the reviewed release revision for the production build.
 
-Increase `versionCode` above the last distributed production build and set a new `versionName` in [app/build.gradle.kts](../apps/android-pos/app/build.gradle.kts). For example, an update from `0.1.0` with code `1` can use `0.1.1` with code `2`. Keep the production application ID `com.icecreampost.pos` and reuse the production signing key so Android can install the update over the existing app.
+From repository-root PowerShell, run the release command.
 
-### Build the production APK
+```powershell
+.\apps\android-pos\scripts\release-pos.ps1 -Publish
+```
+
+Enter the password in the Android signing prompt. The command picks the next version, runs the DEV checks, builds both APKs, and verifies the production package and signer. It then verifies the uploaded APK before publishing and checking the update manifest. The signed APK and release details are saved in `apps/android-pos/.local/releases/<version>`.
+
+If publishing fails after the script archives the signed APK, resume with its version. The command reuses the archive and verifies the APK before continuing.
+
+```powershell
+.\apps\android-pos\scripts\release-pos.ps1 -Publish -ResumeVersion 0.1.7
+```
+
+Keep the existing production keystore in `apps/android-pos/.local/coolerz-production.p12`. Set the production backend and update feed in `apps/android-pos/local.properties` when setting up a new checkout. If the Supabase CLI needs authentication, run `pnpm exec supabase login` with an account that can publish to the production project.
+
+Run the same command without `-Publish` to preview the next version and check the local production settings. The command accepts `-Version` and `-VersionCode` for a planned version or a handset already running a higher version code. Deploy any required production migrations and Edge Functions before publishing the APK that uses them. [Database and Edge Function release steps](../supabase/README.md)
+
+After the command confirms publication, sync the POS and check that its pending sales queue is empty. Open **More → App updates**, check for updates, and tap **Download and install**. Confirm **Update** in Android, then check the installed version and stall sync status.
+
+### Build the production APK manually
+
+For a manual build, set a newer `versionName` and `versionCode` in [app/build.gradle.kts](../apps/android-pos/app/build.gradle.kts) or supply the `posReleaseVersionName` and `posReleaseVersionCode` Gradle properties. Keep the production application ID `com.icecreampost.pos` and reuse the existing signing key.
 
 ```powershell
 cd "C:\Desktop Apps and Files\Ice cream system\apps\android-pos"
@@ -131,7 +151,7 @@ Run the following in PowerShell. Set `$releaseVersion` to the `versionName` you 
 
 ```powershell
 Set-Location 'C:\Desktop Apps and Files\Ice cream system'
-$releaseVersion = '0.1.1'
+$releaseVersion = '0.1.6'
 $keystore = Join-Path $PWD 'apps/android-pos/.local/coolerz-production.p12'
 $signer = Join-Path $env:LOCALAPPDATA 'Android/Sdk/build-tools/36.0.0/apksigner.bat'
 $unsignedApk = Join-Path $PWD 'apps/android-pos/app/build/outputs/apk/production/release/app-production-release-unsigned.apk'

@@ -1,4 +1,4 @@
-export const LIVE_REFRESH_INTERVAL_MS = 3_000
+export const LIVE_REFRESH_INTERVAL_MS = 15_000
 
 type RefreshWindow = Pick<Window, 'setInterval' | 'clearInterval' | 'addEventListener' | 'removeEventListener'>
 type RefreshDocument = Pick<Document, 'visibilityState' | 'addEventListener' | 'removeEventListener'>

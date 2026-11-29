@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { startWorkspaceAutoRefresh } from './live-sync.ts'
+import { LIVE_REFRESH_INTERVAL_MS, startWorkspaceAutoRefresh } from './live-sync.ts'
 
 test('auto refresh runs on its interval and browser focus while visible', () => {
   let refreshes = 0
   let intervalCallback: (() => void) | undefined
+  let intervalMs = 0
   const windowListeners = new Map<string, () => void>()
   const documentListeners = new Map<string, () => void>()
   const fakeWindow = {
-    setInterval(callback: () => void) { intervalCallback = callback; return 7 },
+    setInterval(callback: () => void, milliseconds: number) { intervalCallback = callback; intervalMs = milliseconds; return 7 },
     clearInterval() {},
     addEventListener(name: string, callback: () => void) { windowListeners.set(name, callback) },
     removeEventListener(name: string) { windowListeners.delete(name) },
@@ -28,6 +29,7 @@ test('auto refresh runs on its interval and browser focus while visible', () => 
   windowListeners.get('focus')?.()
 
   assert.equal(refreshes, 2)
+  assert.equal(intervalMs, LIVE_REFRESH_INTERVAL_MS)
   stop()
   assert.equal(windowListeners.size, 0)
   assert.equal(documentListeners.size, 0)
@@ -36,8 +38,9 @@ test('auto refresh runs on its interval and browser focus while visible', () => 
 test('auto refresh does not query the IMS while the tab is hidden', () => {
   let refreshes = 0
   let intervalCallback: (() => void) | undefined
+  let intervalMs = 0
   const fakeWindow = {
-    setInterval(callback: () => void) { intervalCallback = callback; return 9 },
+    setInterval(callback: () => void, milliseconds: number) { intervalCallback = callback; intervalMs = milliseconds; return 9 },
     clearInterval() {},
     addEventListener() {},
     removeEventListener() {},
@@ -56,4 +59,5 @@ test('auto refresh does not query the IMS while the tab is hidden', () => {
   intervalCallback?.()
 
   assert.equal(refreshes, 0)
+  assert.equal(intervalMs, LIVE_REFRESH_INTERVAL_MS)
 })
